@@ -1126,8 +1126,85 @@ namespace Trickster.Bots
             if (coverHonor != null)
                 return coverHonor;
 
+            //  Ducking is only a saving when the card we keep still wins a trick later. Checked last,
+            //  so trumping in, the setting-trick cash, dummy's long good suit and honour covering all
+            //  keep their existing priority; this only replaces the "play low" default, and only in the
+            //  one shape where playing low is not a saving at all.
+            var winnerAtRisk = TryCashWinnerThreatenedByCheapDummyTrick(state, ledSuit);
+            if (winnerAtRisk != null)
+                return winnerAtRisk;
+
             // Second hand rules: play low generally best.
             return SuggestDefensiveDiscard(state);
+        }
+
+        //  WHY THIS EXISTS
+        //  "Second hand low" is only a saving when the card we keep still wins a trick later. In a suit
+        //  contract it can be thrown away outright. Two positions from game 556 (3S by North, East and
+        //  West played by this engine) are both double-dummy one-trick losses, and both have the same
+        //  shape:
+        //    trick four: declarer leads the singleton club from hand; East holds AC QC TC 5C 3C over
+        //      dummy's KC JC 7C and played 3C, so the trick was taken on the cheap and the club
+        //      winners died under a ruff (E/W 4 instead of 5);
+        //    trick six: declarer leads a low diamond into dummy's bare QD; East holds KD 7D 3D and
+        //      played 3D, again conceding a trick KD was always going to win (E/W 3 instead of 4).
+        //  When dummy's SMALLEST card in the led suit already outranks both the card led and our
+        //  smallest, ducking cannot stop that trick being taken - it only forfeits the timing. So cash
+        //  the winner, with the cheapest card that is high enough to do it.
+        //
+        //  WHAT IT READS (and what it must never read)
+        //  Public information only: the cards already played, our own legal cards, dummy's exposed hand
+        //  (gated by CanSeeHand, the same gate the rest of the bot uses) and one suit partner has
+        //  already shown out of, which PlayersCollectionBase deduces from the cards played rather than
+        //  from a hand. No opponent hand is constructed or measured here, so an opponent's cards cannot
+        //  reach the decision even by accident.
+        private Card TryCashWinnerThreatenedByCheapDummyTrick(SuggestCardState<BridgeOptions> state, Suit ledSuit)
+        {
+            var ledCard = state.trick[0];
+
+            //  notrump is where ducking IS a technique (hold-up play cuts declarer's long suit), and a
+            //  trump led through us cannot be ruffed at all - this rule is only for the ruffing shape
+            if (state.trumpSuit == Suit.Unknown || EffectiveSuit(ledCard) == state.trumpSuit)
+                return null;
+
+            var players = new PlayersCollectionBase(this, state.players);
+            var dummy = GetDummy(state);
+
+            //  only when dummy plays immediately after us and still holds the led suit: then dummy must
+            //  follow, so the winner we cash is safe from being ruffed on THIS trick
+            if (GetNextSeat(state) != dummy.Seat || !CanSeeHand(players, state.player, dummy))
+                return null;
+
+            var dummyHand = new Hand(dummy.Hand);
+            var dummysLowestInSuit = dummyHand.Where(c => EffectiveSuit(c) == ledSuit).OrderBy(RankSort).FirstOrDefault();
+            if (dummysLowestInSuit == null)
+                return null;
+
+            var ourLowestInSuit = state.legalCards.Where(c => EffectiveSuit(c) == ledSuit).OrderBy(RankSort).FirstOrDefault();
+            if (ourLowestInSuit == null)
+                return null;
+
+            //  would ducking still lose the trick? no, unless dummy's smallest card outranks both the
+            //  card led and the card we would have played
+            if (RankSort(dummysLowestInSuit) <= Math.Max(RankSort(ledCard), RankSort(ourLowestInSuit)))
+                return null;
+
+            //  partner plays last: if partner has shown out of the led suit they will ruff, and cashing
+            //  our winner would burn it instead of banking the trick
+            if (players.TargetIsVoidInSuit(state.player, players.PartnerOf(state.player), ledSuit, state.cardsPlayed))
+                return null;
+
+            //  The cheapest card of ours that actually TAKES this trick. IsCardHigh insists that every
+            //  higher card of the suit appears in the list it is given, so accounting for our own hand
+            //  plus the cards already played means "nothing the other side can produce beats this card".
+            //  Dummy's honour is deliberately NOT accounted for - a K still sitting in dummy's hand beats
+            //  our T, and measuring against dummy's cards too would have us "cash" the ten (that was the
+            //  first version of this method, and game 556 trick four returned TC instead of AC).
+            var ourCardsAndTricks = state.legalCards.Concat(state.cardsPlayed);
+            return state.legalCards
+                .Where(c => EffectiveSuit(c) == ledSuit && IsCardHigh(c, ourCardsAndTricks))
+                .OrderBy(RankSort)
+                .FirstOrDefault();
         }
 
         private bool IsEquivalent(Card card, Card target, IEnumerable<Card> cardsOutOfPlay)

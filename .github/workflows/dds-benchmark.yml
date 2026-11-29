@@ -65,8 +65,10 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           ls dds/src/Makefiles
-          make -C dds/src/Makefiles -f Makefile_linux_static -j"$(nproc)" 2>&1 | tail -30
-          lib="$(find dds -name '*.a' | head -1)"
+          #  the makefile includes "Makefiles/sources.txt" and writes to ../test and ../examples, so it
+          #  must run from src/, not from src/Makefiles; it produces libdds.a
+          make -C dds/src -f Makefiles/Makefile_linux_static -j"$(nproc)" 2>&1 | tail -40
+          lib="$(find dds/src -maxdepth 2 -name 'libdds*.a' | head -1)"
           if [ -z "$lib" ]; then
             echo "::error::the documented build produced no static library"
             find dds -maxdepth 4 \( -name '*.a' -o -name '*.o' \) | head -20
@@ -74,6 +76,7 @@ jobs:
           fi
           echo "DDS_LIB=$(realpath "$lib")" | tee -a "$GITHUB_ENV"
           echo "DDS_ROOT=$(realpath dds)" | tee -a "$GITHUB_ENV"
+          echo "static library: $(realpath "$lib")"
 
       - name: Build the PBN driver against the verified headers
         working-directory: ${{ runner.temp }}

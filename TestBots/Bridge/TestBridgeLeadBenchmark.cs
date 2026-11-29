@@ -353,6 +353,220 @@ namespace TestBots
             return Notation(bot.SuggestNextCard(state));
         }
 
+        //  ── auction-aware positions ──────────────────────────────────────────────────────────
+        //  The committed deck carries deals only, and no .lin or auction-bearing fixture exists on this
+        //  machine, so the auctions here are produced by the engine's OWN bidder on those deals. They are
+        //  therefore synthetic in origin but not invented: this is exactly the auction the system would
+        //  reach on that board, which makes it the right input for testing what the lead logic does with
+        //  partner's bid. It is reported as engine-generated, never as a real tournament auction.
+        private sealed class Auction
+        {
+            public Board Board;
+            public int Dealer;
+            public int Declarer;
+            public int Level;
+            public Suit Trump;
+            public List<int>[] History;
+            public bool IsNoTrump => Trump == Suit.Unknown;
+            public string Contract => $"{Level}{(IsNoTrump ? "NT" : SuitName(Trump))}";
+        }
+
+        //  runs the real bidder until the auction closes; returns null when the board is passed out
+        private static Auction BuildAuction(Board board, int dealerSeat, BridgeBot bot)
+        {
+            var chron = new List<int>();
+            var perSeat = Enumerable.Range(0, 4).Select(_ => new List<int>()).ToArray();
+            var lastDeclare = -1;
+            var lastDeclareSeat = -1;
+            var passesSinceDeclare = 0;
+
+            for (var n = 0; n < 24; n++)
+            {
+                var seat = (dealerSeat + chron.Count) % 4;
+                var bid = bot.SuggestBid(new BridgeBidHistory(chron), new Hand(board.Cards[seat]), "None", 0);
+                chron.Add(bid.value);
+                perSeat[seat].Add(bid.value);
+
+                if (DeclareBid.Is(bid.value))
+                {
+                    lastDeclare = bid.value;
+                    lastDeclareSeat = seat;
+                    passesSinceDeclare = 0;
+                }
+                else if (bid.value == BidBase.Pass && lastDeclare >= 0)
+                {
+                    passesSinceDeclare++;
+                    if (passesSinceDeclare == 3) break;
+                }
+                else if (bid.value != BidBase.Pass)
+                {
+                    passesSinceDeclare = 0;
+                }
+            }
+
+            if (lastDeclare < 0) return null;
+
+            var declare = new DeclareBid(lastDeclare);
+            //  declarer is the first player of the declaring pair to have bid the final strain, which is
+            //  the Laws definition and is what the rest of the engine assumes
+            var declaringPair = lastDeclareSeat % 2;
+            var declarer = lastDeclareSeat;
+            for (var i = 0; i < chron.Count; i++)
+            {
+                var s = (dealerSeat + i) % 4;
+                if (!DeclareBid.Is(chron[i])) continue;
+                var d = new DeclareBid(chron[i]);
+                if (d.suit == declare.suit && s % 2 == declaringPair) { declarer = s; break; }
+            }
+
+            return new Auction
+            {
+                Board = board,
+                Dealer = dealerSeat,
+                Declarer = declarer,
+                Level = declare.level,
+                Trump = declare.suit,
+                History = perSeat,
+            };
+        }
+
+        [TestMethod]
+        public void AuctionLeadBenchmark_WritesAuctionAwareTable()
+        {
+            var pbn = Environment.GetEnvironmentVariable("BM_PBN") ?? FindDeck();
+            var outPath = Environment.GetEnvironmentVariable("BM_AUCTION");
+            if (string.IsNullOrEmpty(pbn) || string.IsNullOrEmpty(outPath))
+                Assert.Inconclusive("set BM_PBN and BM_AUCTION to run the auction-aware lead table");
+
+            var boards = Parse(pbn);
+            var positions = new List<Auction>();
+
+            foreach (var board in boards)
+                for (var dealer = 0; dealer < 4; dealer++)
+                {
+                    var a = BuildAuction(board, dealer, new BridgeBot(new BridgeOptions(), Suit.Unknown));
+                    if (a != null) positions.Add(a);
+                }
+
+            Assert.IsTrue(positions.Count > 20, $"only {positions.Count} auctions closed");
+
+            var table = new List<string> { "board,contract,strain,declarer,leader,lead,declarerTricks" };
+            var chosen = new List<string>
+                { "board,contract,strain,declarer,leader,chosenLead,partnerBidSuit,partnerBidLevel,openerBidSuit" };
+            var probes = 0;
+            illegalCount = 0;
+
+            foreach (var a in positions)
+            {
+                var leaderIdx = (a.Declarer + 3) % 4;
+                var dummyIdx = (a.Declarer + 2) % 4;
+                var partnerIdx = (leaderIdx + 2) % 4;          //  leader's partner
+
+                //  what the leader can legitimately infer from the auction: partner's own bids and the
+                //  opponents' - both public, both already delivered to the engine by the API
+                var partnerBid = a.History[partnerIdx].FirstOrDefault(b => DeclareBid.Is(b));
+                var openerBid = a.History[(a.Dealer) % 4].FirstOrDefault(b => DeclareBid.Is(b));
+                var strain = a.IsNoTrump ? "NT" : SuitName(a.Trump);
+
+                var pos = new Position { Level = a.Level, SuitLetter = a.IsNoTrump ? 'N' : LetterToChar(a.Trump), Declarer = a.Declarer };
+                var holder = a.Board.Cards[leaderIdx];
+                var legal = Enumerable.Range(0, holder.Length / 2).Select(i => holder.Substring(i * 2, 2)).ToList();
+
+                var bot = new BridgeBot(new BridgeOptions(), a.Trump);   //  reused for the natural lead below
+                var chosenLead = NaturalOpeningLeadAuction(a, bot);
+                if (!legal.Contains(chosenLead))
+                    throw new InvalidOperationException($"{a.Board.Number} {a.Contract}: chosen lead {chosenLead} is illegal");
+                chosen.Add($"{a.Board.Number},{a.Contract},{strain},{At(a.Declarer)},{At(leaderIdx)},{chosenLead}," +
+                           $"{(partnerBid == 0 ? "none" : DescribeSuit(partnerBid))},{(partnerBid == 0 ? 0 : new DeclareBid(partnerBid).level)}," +
+                           $"{(openerBid == 0 ? "none" : DescribeSuit(openerBid))}");
+
+                foreach (var lead in legal)
+                {
+                    var line = new List<string>();
+                    var tricks = PlayAuctionWithForcedLead(a, lead, out var illegal);
+                    if (illegal) { illegalCount++; continue; }
+                    table.Add($"{a.Board.Number},{a.Contract},{strain},{At(a.Declarer)},{At(leaderIdx)},{lead},{tricks}");
+                    probes++;
+                }
+            }
+
+            File.WriteAllLines(outPath, table);
+            File.WriteAllLines(outPath.Replace(".csv", "-chosen.csv"), chosen);
+            Assert.AreEqual(0, illegalCount, "no forced or chosen lead may be illegal");
+            Assert.IsTrue(probes > 1000, $"auction table must be populated (probes={probes})");
+            TestContext?.WriteLine($"auctions closed: {positions.Count}, probes: {probes}");
+        }
+
+        private static char LetterToChar(Suit s) => s switch
+        {
+            Suit.Spades => 'S', Suit.Hearts => 'H', Suit.Diamonds => 'D', Suit.Clubs => 'C', _ => 'N'
+        };
+
+        private static string DescribeSuit(int bid)
+        {
+            var d = new DeclareBid(bid);
+            return d.suit == Suit.Unknown ? "NT" : LetterToChar(d.suit).ToString();
+        }
+
+        //  the natural lead, asked from a real auction rather than a synthetic contract
+        private static string NaturalOpeningLeadAuction(Auction a, BridgeBot bot)
+        {
+            var leaderIdx = (a.Declarer + 3) % 4;
+            var dummyIdx = (a.Declarer + 2) % 4;
+            var players = Enumerable.Range(0, 4).Select(lookedAt => new TestPlayer(
+                bid: lookedAt == a.Declarer ? new DeclareBid(a.Level, a.Trump)
+                    : lookedAt == dummyIdx ? BidBase.Dummy
+                    : BridgeBid.Defend,
+                hand: lookedAt == leaderIdx ? string.Join("", Cards(a.Board, lookedAt)) : UnknownHand,
+                cardsTaken: "",
+                seat: lookedAt)
+            { BidHistory = DeliveredHistory(a, lookedAt) })
+                .OrderBy(p => (4 + p.Seat - leaderIdx) % 4).ToList();
+
+            var state = new TestCardState<BridgeOptions>(bot, players, "")
+            {
+                cardsPlayedInOrder = "",
+                trumpSuit = a.Trump
+            };
+            return Notation(bot.SuggestNextCard(state));
+        }
+
+        //  full-board replay with the opening card forced, everything else played from the same engine
+        private static int PlayAuctionWithForcedLead(Auction a, string forcedLead, out bool illegal)
+        {
+            illegal = false;
+            var pos = new Position { Level = a.Level, SuitLetter = a.IsNoTrump ? 'N' : LetterToChar(a.Trump), Declarer = a.Declarer };
+            var line = new List<string>();
+            var tricks = PlayWithForcedLead(a.Board, pos, forcedLead,
+                (o, t) => new BridgeBot(o, t), line, out _, out illegal);
+            return tricks;
+        }
+
+        private static IEnumerable<string> Cards(Board board, int seat) =>
+            Enumerable.Range(0, board.Cards[seat].Length / 2).Select(i => board.Cards[seat].Substring(i * 2, 2));
+
+        private static string SuitName(Suit s) => s switch
+        {
+            Suit.Spades => "S", Suit.Hearts => "H", Suit.Diamonds => "D", Suit.Clubs => "C", _ => "NT"
+        };
+
+        //  production delivers the auction this way, and only this way. Verified by reading
+        //  Greta's src/services/tricksterPlay.js at the request builder:
+        //      bidHistory: [seat === declarer ? contractBid : TRICKSTER_BID_PASS]
+        //  one element per seat - the final contract for declarer, a bare pass for the other three.
+        //  The bids themselves never cross the play boundary. Flipping this flag reproduces exactly
+        //  that shape so the cost of the gap can be measured instead of argued about.
+        private static readonly bool ProdHistory =
+            Environment.GetEnvironmentVariable("BM_PROD_HISTORY") == "1";
+
+        private static List<int> DeliveredHistory(Auction a, int seat)
+        {
+            if (!ProdHistory) return a.History[seat].Any() ? a.History[seat] : new List<int> { BidBase.Pass };
+            return seat == a.Declarer
+                ? new List<int> { new DeclareBid(a.Level, a.Trump) }
+                : new List<int> { BidBase.Pass };
+        }
+
         private static string FindDeck()
         {
             var dir = new DirectoryInfo(AppContext.BaseDirectory);

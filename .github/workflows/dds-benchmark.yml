@@ -61,6 +61,16 @@ jobs:
           test "$(git -C dds rev-parse HEAD)" = "$DDS_SHA"
           echo "verified upstream commit: $(git -C dds rev-parse HEAD)"
 
+      - name: Install the headers the pinned makefile asks for
+        run: |
+          #  Makefile_linux_static compiles with -DDDS_THREADS_BOOST, so parallel.h pulls in
+          #  <boost/thread.hpp>, which is not preinstalled on ubuntu-latest. Installing it here keeps
+          #  the upstream build flags untouched; overriding them would change threading semantics and
+          #  silently diverge from the documented build.
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libboost-thread-dev libboost-system-dev
+          ls /usr/include/boost/thread.hpp
+
       - name: Build the native library with the documented Linux makefile
         working-directory: ${{ runner.temp }}
         run: |
@@ -82,7 +92,9 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           cp "$GITHUB_WORKSPACE/tools/dds-bench/dds_driver.cpp" driver.cpp
-          g++ -O2 -std=c++11 -I "$DDS_ROOT/include" driver.cpp "$DDS_LIB" -lpthread -o driver
+          #  libdds.a carries unresolved boost::thread symbols, so the executable link must name them
+          g++ -O2 -std=c++11 -fopenmp -I "$DDS_ROOT/include" driver.cpp "$DDS_LIB" \
+              -lboost_thread -lboost_system -lpthread -o driver
           test -x ./driver
           echo "DRIVER=$PWD/driver" | tee -a "$GITHUB_ENV"
 

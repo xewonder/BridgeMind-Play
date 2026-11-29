@@ -92,32 +92,37 @@ for (const l of lines) {
     continue;
   }
 }
+//  the batch carries the requests plus a deliberate tail: the first ten are replayed at the end to
+//  prove the process does not drift. So the expected answer count is requests + 10, and the tail is
+//  consumed by the determinism check rather than appended to the table.
+const REPEATS = 10;
 console.log(`answers parsed: ${answers.length}, driver errors/rejects: ${errors}`);
 
-if (answers.length !== requests.length) {
-  console.error(`::error:: answered ${answers.length} of ${requests.length} probes - refusing to write a partial table`);
+if (answers.length !== requests.length + REPEATS) {
+  console.error(`::error:: answered ${answers.length}, expected ${requests.length + REPEATS} - refusing to write a partial table`);
   process.exit(1);
 }
+const tableAnswers = answers.slice(0, requests.length);
 
-for (let i = 0; i < answers.length; i++) {
+for (let i = 0; i < tableAnswers.length; i++) {
   const meta = index[i];
-  if (answers[i].card !== meta.lead) {
-    console.error(`::error:: answer ${i} is for card ${answers[i].card} but the position expected ${meta.lead} - alignment broken, aborting`);
+  if (tableAnswers[i].card !== meta.lead) {
+    console.error(`::error:: answer ${i} is for card ${tableAnswers[i].card} but the position expected ${meta.lead} - alignment broken, aborting`);
     process.exit(1);
   }
   //  the leader is declarer's LHO by construction, so the leader's pair IS the defence, and the
   //  number SolveBoard returned is what the defence can still take from here
-  if (answers[i].pair !== "NS" && answers[i].pair !== "EW") {
-    console.error(`::error:: answer ${i} has no pair label: ${answers[i].pair}`);
+  if (tableAnswers[i].pair !== "NS" && tableAnswers[i].pair !== "EW") {
+    console.error(`::error:: answer ${i} has no pair label: ${tableAnswers[i].pair}`);
     process.exit(1);
   }
   const leaderIsNS = meta.leader === "North" || meta.leader === "South";
   const declaredPair = leaderIsNS ? "NS" : "EW";
-  if (answers[i].pair !== declaredPair) {
-    console.error(`::error:: answer ${i} reports ${answers[i].pair} for a leader in ${declaredPair} - perspective changed mid-run`);
+  if (tableAnswers[i].pair !== declaredPair) {
+    console.error(`::error:: answer ${i} reports ${tableAnswers[i].pair} for a leader in ${declaredPair} - perspective changed mid-run`);
     process.exit(1);
   }
-  const defenderTricks = answers[i].tricks;
+  const defenderTricks = tableAnswers[i].tricks;
   const required = 6 + Number(meta.contract[0]);
   rows.push([meta.board, meta.contract, meta.strain, meta.declarer, meta.leader, meta.lead,
     defenderTricks, 13 - defenderTricks, required].join(","));
@@ -127,10 +132,10 @@ writeFileSync(outPath, rows.join("\n") + "\n");
 
 //  determinism inside one process: the repeated head must equal the original head exactly. This is the
 //  check the JavaScript wrapper would have failed, and it is cheap here.
-const head = answers.slice(0, 10);
-const tail = answers.slice(answers.length - 10);
+const head = tableAnswers.slice(0, REPEATS);
+const tail = answers.slice(answers.length - REPEATS);
 const drift = [];
-for (let i = 0; i < 10; i++) if (head[i].tricks !== tail[i].tricks || head[i].card !== tail[i].card) drift.push(i);
+for (let i = 0; i < REPEATS; i++) if (head[i].tricks !== tail[i].tricks || head[i].card !== tail[i].card) drift.push(i);
 console.log(`determinism over ${requests.length} in-process probes: ${drift.length === 0 ? "stable" : "DRIFT at " + drift.join(",")}`);
 if (drift.length) {
   console.error("::error:: the batch process drifts; a table built from it is not trustworthy");

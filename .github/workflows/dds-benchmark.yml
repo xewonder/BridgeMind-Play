@@ -92,9 +92,24 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           cp "$GITHUB_WORKSPACE/tools/dds-bench/dds_driver.cpp" driver.cpp
-          #  libdds.a carries unresolved boost::thread symbols, so the executable link must name them
-          g++ -O2 -std=c++11 -fopenmp -I "$DDS_ROOT/include" driver.cpp "$DDS_LIB" \
-              -lboost_thread -lboost_system -lpthread -o driver
+          #  libdds.a carries unresolved boost::thread symbols. The runner image has no
+          #  libboost_system at all, and the linker never asked for one, so link only what is needed
+          #  and let an unresolved-symbol failure surface as itself rather than as a missing -l.
+          LINK_OK=0
+          for extra in "" "-lboost_system"; do
+            if g++ -O2 -std=c++11 -fopenmp -I "$DDS_ROOT/include" driver.cpp "$DDS_LIB" \
+                 -lboost_thread $extra -lpthread -o driver; then
+              LINK_OK=1
+              echo "driver linked with: -lboost_thread $extra"
+              break
+            fi
+            echo "link attempt failed with: -lboost_thread $extra"
+          done
+          if [ "$LINK_OK" != "1" ]; then
+            echo "::error::could not link the driver"
+            ls /usr/lib/x86_64-linux-gnu/ | grep -i boost | head -20
+            exit 1
+          fi
           test -x ./driver
           echo "DRIVER=$PWD/driver" | tee -a "$GITHUB_ENV"
 

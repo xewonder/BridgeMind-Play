@@ -136,9 +136,10 @@ void HandleBoard(int argc, char** argv) {
     char message[80];
     std::memset(message, 0, sizeof(message));
 
-    //  target -1 with mode 1 asks for the trick count of every playable card, which is what the
-    //  node benchmark needs; solutions is capped at 13 by futureTricks' own arrays
-    int code = SolveBoardPBN(dl, -1, 13, 1, &fut, 0);
+    //  solutions must be at most 12: 13 returns RETURN_SOLNS_WRONG_HI (-9), which is what the first
+    //  CI run reported as a solver failure when it was this program's own bug. mode 1 asks for the
+    //  trick count of every playable card, so 12 covers a full opening lead as well.
+    int code = SolveBoardPBN(dl, -1, 12, 1, &fut, 0);
     if (code != RETURN_NO_FAULT) { Fail("SolveBoardPBN", code, message); return; }
 
     std::printf("NODECARDS %d\n", fut.cards);

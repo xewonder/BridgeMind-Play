@@ -184,6 +184,7 @@ jobs:
             ${{ runner.temp }}/validation.txt
             ${{ runner.temp }}/validation.log
             ${{ runner.temp }}/perspective.json
-            ${{ runner.temp }}/dd-dds.csv`n            ${{ runner.temp }}/dd-lead-table.csv
+            ${{ runner.temp }}/dd-dds.csv
+            ${{ runner.temp }}/dd-lead-table.csv
           if-no-files-found: warn
           retention-days: 30

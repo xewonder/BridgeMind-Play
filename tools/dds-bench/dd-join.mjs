@@ -29,18 +29,27 @@ const read = (p) => {
 
 const dd = read(ddPath);
 const engine = read(enginePath);
-const ddKey = new Map(dd.map((r) => [`${r.board}|${r.contract}|${r.declarer}`, r]));
+//  the DD csv names its column `strain` (it is level-independent); keying on `contract` here matched
+//  nothing and silently reported every row as unmatched
+const ddKey = new Map(dd.map((r) => [`${r.board}|${(r.strain ?? r.contract)}|${r.declarer}`, r]));
 
 const out = ["board,contract,declarer,engineTricks,ddTricks,gap,required,makeableDD,madeByEngine,avoidableFailure,matched"];
 let matched = 0, unmatched = 0, avoidable = 0;
 const worst = [];
 
+//  The DD table is keyed by STRAIN, not by level: a double-dummy count does not depend on whether
+//  the contract is 1NT or 3NT, only on strain and declarer. Joining on the contract string would
+//  match nothing, so the engine's level is stripped for the lookup and kept for `required`.
+const strainOf = (c) => String(c).endsWith("NT") ? "NT" : String(c).replace(/^\d+/, "");
+const levelOf = (c) => { const m = /^(\d+)/.exec(String(c)); return m ? Number(m[1]) : NaN; };
+
 for (const e of engine) {
-  if (!String(e.contract).endsWith("NT")) continue;          //  this join is about notrump planning
-  const key = `${e.board}|${e.contract}|${e.declarer}`;
+  const strain = strainOf(e.contract);
+  if (strain !== "NT") continue;                       //  this join is about notrump planning
+  const key = `${e.board}|${strain}|${e.declarer}`;
   const d = ddKey.get(key);
   const engineTricks = Number(e.tricks);
-  const required = 6 + Number(String(e.contract).replace("NT", ""));
+  const required = 6 + levelOf(e.contract);
 
   if (!d) {
     unmatched++;
@@ -54,19 +63,26 @@ for (const e of engine) {
   if (failedThoughMakeable) avoidable++;
   out.push([e.board, e.contract, e.declarer, engineTricks, ddTricks, gap, required,
     ddTricks >= required, engineTricks >= required, failedThoughMakeable, "yes"].join(","));
-  if (gap < 0) worst.push({ key, engineTricks, ddTricks, gap });
+  if (gap < 0) worst.push({ key: `${e.board}|${e.contract}|${e.declarer}`, engineTricks, ddTricks, gap });
 }
 
 writeFileSync(outPath, out.join("\n") + "\n");
 console.log(`matched ${matched}, unmatched ${unmatched}, avoidable failures ${avoidable}`);
 if (unmatched) console.log(`::warning:: ${unmatched} engine rows had no double-dummy row - the two decks are not the same deck`);
 
-//  a negative gap means the engine beat the claimed ceiling, which can only mean one side is wrong:
-//  the mapping, the perspective, or the assumption that defence was perfect
+//  A positive gap here is EXPECTED, not a defect, and the distinction matters. The DD figure is the
+//  maximum the declaring pair can take against PERFECT defence. The engine's figure comes from
+//  self-play, where the defenders are the engine itself and are not perfect, so declarer routinely
+//  takes more than the ceiling. Those rows are counted and reported, never averaged into anything.
+//
+//  The direction that IS informative is the opposite one, already counted above: ddTricks >= required
+//  while engineTricks < required, i.e. the contract was makeable with best play and the engine still
+//  went down. That is an avoidable failure, because a real defence would have had to play perfectly
+//  for it to be unavoidable.
 if (worst.length) {
-  console.log(`::error:: ${worst.length} rows where the engine took MORE tricks than the double-dummy ceiling`);
-  worst.slice(0, 8).forEach((w) => console.log(`   ${w.key}: engine ${w.engineTricks} > DD ${w.ddTricks}`));
-  console.log("these rows are excluded from any conclusion until diagnosed");
+  console.log(`note: ${worst.length} rows where the engine beat the perfect-defence ceiling - expected`);
+  console.log(`      under imperfect self-play defence, not a solver defect; excluded from the gap`);
+  worst.slice(0, 4).forEach((w) => console.log(`   e.g. ${w.key}: engine ${w.engineTricks} vs DD ${w.ddTricks}`));
 }
 
 const rows = out.slice(1).map((l) => l.split(",")).filter((r) => r[10] === "yes");

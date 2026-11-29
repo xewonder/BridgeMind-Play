@@ -342,6 +342,10 @@ namespace TestBots
         public void NtBenchmark_RunsDeckAndWritesCsv()
         {
             var pbn = Environment.GetEnvironmentVariable("BM_PBN") ?? FindDeck();
+            //  true when this run uses the repository's own evidence deck, whether found by the
+            //  default lookup or pointed at explicitly
+            var usingCommittedDeck = string.Equals(Path.GetFileName(pbn), "nt-ab-deck.pbn",
+                StringComparison.OrdinalIgnoreCase);
             var outPath = Environment.GetEnvironmentVariable("BM_OUT");
             var kind = Environment.GetEnvironmentVariable("BM_KIND") ?? "both";
             Assert.IsNotNull(pbn, "test-fixtures/tournaments/nt-ab-deck.pbn is missing from the repository");
@@ -350,13 +354,19 @@ namespace TestBots
 
             var boards = WithFixtures(Parse(pbn));
 
-            //  known-answer control on the suit order: board 3's North hand is recorded verbatim in
-            //  TestBridgeNtPlanner.cs as T6.J632.Q76.AJ62. Parsed in any other suit order this fails
-            //  loudly instead of quietly benchmarking a relabelled deck.
-            var b3 = boards.FirstOrDefault(b => b.Number == 3);
-            if (b3 != null)
+            //  known-answer control on the suit order, applied to the committed deck only: board 3's
+            //  North hand is recorded verbatim in TestBridgeNtPlanner.cs as T6.J632.Q76.AJ62. Parsed in
+            //  any other suit order this fails loudly instead of quietly benchmarking a relabelled deck.
+            //  An evaluation sample has its own board 3, so the constant cannot apply there - the
+            //  structural invariants in Build (52 distinct cards, thirteen per hand, S.H.D.C groups) are
+            //  still enforced on every deck.
+            if (usingCommittedDeck)
+            {
+                var b3 = boards.FirstOrDefault(b => b.Number == 3);
+                Assert.IsNotNull(b3, "the committed deck must contain board 3 for the suit-order control");
                 Assert.AreEqual("6STS2H3H6HJH6D7DQD2C6CJCAC", Canonical(b3.Cards[0]),
                     "board 3 North must parse as T6.J632.Q76.AJ62 (S.H.D.C)");
+            }
             var rows = new List<string> { "board,contract,declarer,tricks,linehash" };
             var illegal = 0;
 
@@ -388,20 +398,26 @@ namespace TestBots
 
             File.WriteAllLines(outPath, rows);
 
-            //  KNOWN NEGATIVE, bounded. Board #54 2NT by North is the one scenario in the accepted
-            //  evidence where the planner loses ground: the clean build makes eight tricks, the
-            //  candidate takes seven, because the plan develops a nine-card club fit and never notices
-            //  that cashing the running diamonds already makes the contract. The bound below freezes
-            //  the SIZE of that loss and nothing else - no card is pinned - so the next phase may fix
-            //  it freely but may not quietly make it worse.
+            //  BOARD 54, BOUNDED. In the previous release phase the planner lost exactly one trick here
+            //  (baseline eight, candidate seven) and that loss was the accepted known negative. The
+            //  running-suit rule recovers it: eight again, contract made. The bound freezes the
+            //  RECOVERY rather than the defect, so the regression cannot silently return, while no
+            //  individual card choice is pinned here.
+            //
+            //  Strict on the committed deck, where board #54 is part of the repository's evidence and
+            //  its absence would mean the guard had silently stopped running. Best-effort on an
+            //  evaluation-only sample deck, which is not expected to contain that board.
             var knownNegative = rows.FirstOrDefault(r => r.StartsWith("54,2NT,North,", StringComparison.Ordinal));
-            Assert.IsNotNull(knownNegative,
-                "board #54 must be in the committed deck, or the known-negative bound never runs");
+            if (usingCommittedDeck)
+                Assert.IsNotNull(knownNegative,
+                    "board #54 must be in the committed deck, or this bound never runs");
+            if (knownNegative != null)
             {
                 var taken = int.Parse(knownNegative.Split(',')[3], CultureInfo.InvariantCulture);
-                Assert.IsTrue(taken >= 7,
-                    $"board #54 2NT by North is the recorded known negative at seven tricks (baseline " +
-                    $"eight). It now takes {taken}, which is worse than the accepted limitation");
+                Assert.IsTrue(taken >= 8,
+                    $"board #54 2NT by North made eight tricks before the planner and should make eight " +
+                    $"again now that a running suit is cashed rather than a second suit developed. It " +
+                    $"takes {taken} - the known negative has come back");
             }
             var nodesPath = Environment.GetEnvironmentVariable("BM_NODES");
             if (!string.IsNullOrEmpty(nodesPath))

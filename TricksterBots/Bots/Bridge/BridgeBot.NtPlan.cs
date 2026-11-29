@@ -74,9 +74,18 @@ namespace Trickster.Bots
             if (plan.suit == Suit.Unknown)
                 return null;
 
-            //  TryBuildNtPlan only accepts a suit this hand can actually develop - short side toward the
-            //  long side, with a card that is not already a winner - so the cheapest such card is the
-            //  development lead, and starting the suit never spends a trick we already owned.
+            //  A running suit is CASHED from the top: it owes nothing, so the only thing to do with it
+            //  is take the tricks while the lead is ours, and the hand that holds the length is the
+            //  hand that should be playing it. A suit that still owes concessions is started with the
+            //  cheapest card that is not already a winner, so beginning it never spends a trick we
+            //  already owned. If this hand holds no winner in a running suit it simply returns null and
+            //  the existing play stands, which is correct - partner is the hand that must run it.
+            if (plan.concessions == 0)
+                return legalCards
+                    .Where(c => EffectiveSuit(c) == plan.suit && IsCardHigh(c, knownCards))
+                    .OrderByDescending(RankSort)
+                    .FirstOrDefault();
+
             return legalCards
                 .Where(c => EffectiveSuit(c) == plan.suit && !IsCardHigh(c, knownCards))
                 .OrderBy(RankSort)
@@ -161,12 +170,22 @@ namespace Trickster.Bots
                 //  short side; when it was not, the whole plan was thrown away instead of falling back
                 //  to the next suit. Measured, twelve suit candidates passed every safety gate above and
                 //  not one produced a lead, because nine were killed here and the rest had nothing
-                //  leadable. A suit this hand cannot start must drop out of the comparison, not abort it:
-                //  development goes from the SHORT hand toward the LONG hand so the long hand keeps its
-                //  entries, and it needs a card that is not already a winner so the start costs nothing.
-                if (leaderLength >= followerLength)
+                //  leadable. A suit this hand cannot start must drop out of the comparison, not abort it.
+                //
+                //  The short-side rule protects an ENTRY: while a suit still owes concessions the long
+                //  hand must not be the one on lead, or it wins the trick too early and its established
+                //  cards are stranded behind a hand it can never reach. That reason disappears at
+                //  concessions == 0. A suit costing nothing is already running - nothing is given up,
+                //  so there is no entry to preserve and no tempo to lose; refusing to play it from the
+                //  long hand then strands the winners instead of protecting them. That was the whole of
+                //  the board #54 loss: the plan kept developing a second suit while winners that cost
+                //  nothing to collect were never collected, and a makeable contract went one down.
+                //  Dropping the rule for that case recovers the eighth trick. Which exact node moved is
+                //  not claimed - the board-wide requirement in TestBridgeNtBenchmark is what guards it.
+                var running = concessions == 0;
+                if (!running && leaderLength >= followerLength)
                     continue;
-                if (!legalCards.Any(c => EffectiveSuit(c) == suit && !IsCardHigh(c, knownCards)))
+                if (!legalCards.Any(c => EffectiveSuit(c) == suit && (running || !IsCardHigh(c, knownCards))))
                     continue;
 
                 if (netGain > best.netGain || (netGain == best.netGain && concessions < best.concessions))

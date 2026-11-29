@@ -61,7 +61,8 @@ namespace TestBots
 
         //  board 54   [Dealer "N"]
         //            N:J4.A.AK8743.AKT9  E:T876.KJ973.9.QJ3  S:A95.T862.2.87652  W:KQ32.Q54.QJT65.4
-        //  2NT by North, dummy South. The one known NEGATIVE in the accepted A/B evidence.
+        //  2NT by North, dummy South. The one made-to-down regression of the previous release phase,
+        //  and the board the running-suit rule below exists to recover.
         private static readonly Dictionary<string, string[]> Board54 = new()
         {
             { "North", new[] { "JS", "4S", "AH", "AD", "KD", "8D", "7D", "4D", "3D", "AC", "KC", "TC", "9C" } },
@@ -359,35 +360,142 @@ namespace TestBots
                 Ask(refusal, "South", "North", "South", 1, Suit.Unknown, leakDefenders: true),
                 "the board #10 refusal also depends on concealed defensive cards");
         }
-        //  ── KNOWN NEGATIVE, recorded for the next development phase ─────────────────────────
-        //  Board #54, 2NT by North, dummy South. Nine clubs lie across the two declaring hands and
-        //  the plan develops them from the short side. But North-South already hold a running diamond
-        //  suit (AK8743, with the king drawn at trick one) and cashing THAT makes nine tricks. The
-        //  planner scores one suit at a time and never compares two independent sources of tricks, so
-        //  it attacks the clubs and the board lands one trick short: 8 on the baseline build, 7 on
-        //  the candidate. The full-board bound is enforced in TestBridgeNtBenchmark, which owns a
-        //  working autonomous replay; what is pinned here is the node itself and the reason.
+
+        //  ── BOARD 54: last phase's known negative, now recovered ─────────────────────────────
+        //  Board #54, 2NT by North, dummy South. Seven diamonds lie across the declaring hands and nine
+        //  clubs; in the previous release the plan attacked the clubs and the board came home one trick
+        //  short, which was the single made-to-down regression in that release's evidence. It was
+        //  recorded as a known negative rather than frozen, precisely so a later phase could fix it.
         //
-        //  Deliberately NOT asserted: that 9C is the right card. Freezing a defective answer would
-        //  block the very fix this case exists to invite.
+        //  The running-suit rule recovers it, and the recovery measures eight tricks against the nine
+        //  the contract needs plus overtricks - see TestBridgeNtBenchmark, which replays all thirteen
+        //  tricks and now requires eight on this scenario.
+        //
+        //  What is NOT claimed here: which later node changed. The opening decision is the same card it
+        //  always was, so this test pins that fact, and the board-wide bound is what guards the gain.
         [TestMethod]
-        public void Board54_2NTByNorth_IsTheRecordedKnownNegative_Node()
+        public void Board54_2NTByNorth_StillOpensTheClubDevelopment_AndMakesEightBoardWide()
         {
             var pos = Through("West", Board54, new List<string[]> { new[] { "QD", "KD", "9D", "2D" } });
             Assert.AreEqual("North", pos.NextLeader, "declarer's KD won trick one, so North leads trick two");
-            Assert.IsTrue(pos.Held["North"].Count(c => SuitOf(c) == "C") == 4 &&
-                          pos.Held["South"].Count(c => SuitOf(c) == "C") == 5,
-                "nine clubs across the two declaring hands is what the plan is reacting to");
-            Assert.IsTrue(pos.Held["North"].Count(c => SuitOf(c) == "D") >= 4,
-                "and a diamond suit of its own is what the plan fails to notice");
+            Assert.AreEqual(4, pos.Held["North"].Count(c => SuitOf(c) == "C"), "declarer holds four clubs");
+            Assert.AreEqual(5, pos.Held["South"].Count(c => SuitOf(c) == "C"), "dummy holds five, nine in total");
 
             var card = Ask(pos, "North", "North", "South", 2, Suit.Unknown);
 
-            //  the loss is only real if the planner actually acts here; if it ever declines, the
-            //  known-negative case has been fixed and this note should be removed
-            Assert.AreNotEqual("4S", card,
-                "baseline answered 4S here. If the candidate now agrees, the known negative at board #54 " +
-                "is resolved - delete this case and re-run the A/B deck");
+            //  Nine clubs between the two hands against four is still the right suit to attack, and the
+            //  engine still starts it. The old loss was not in this decision - it was in what happened
+            //  afterwards, when winners that had become good were never collected. This node is pinned
+            //  so that a future change to the running-suit rule cannot quietly disturb a correct
+            //  opening plan, and the eight-trick requirement is enforced board-wide by the benchmark.
+            Assert.AreEqual("9C", card,
+                "board #54 trick two must still develop the nine-card club fit from the short side; " +
+                $"the engine answered {card} - 4S is the pre-planner baseline, anything else means the " +
+                "running-suit rule has started interfering with a correct development");
+        }
+
+        //  ── RUNNING-SUIT BRANCH: invariance at a node where it genuinely fires ──────────────
+        //  Captured from the 56-board replay, not invented. This is the zero-concession branch that
+        //  recovers board #54, and until now no test had ever observed it executing. Declarer South
+        //  has taken two tricks, dummy North one, twelve cards are down, the plan is spades and it
+        //  costs nothing to run.
+        private const string RunSouthHand = "AS6SAHKDJDQC9C8C6C3C";
+        private const string RunNorthHand = "9S8SKH8HTD9D8D4DKC4C";
+        private const string RunSouthTaken = "3H6H7HJH4S7SKSJS";
+        private const string RunNorthTaken = "2S3SQS5S";
+        private static readonly string[] RunPlayed =
+            { "3H", "6H", "7H", "JH", "4S", "7S", "KS", "JS", "2S", "3S", "QS", "5S" };
+
+        private static IEnumerable<string> Packed(string cards) =>
+            Enumerable.Range(0, cards.Length / 2).Select(i => cards.Substring(i * 2, 2));
+
+        private static string Short(Card c) =>
+            (c.rank == Rank.Ace ? "A" : c.rank == Rank.King ? "K" : c.rank == Rank.Queen ? "Q"
+             : c.rank == Rank.Jack ? "J" : c.rank == Rank.Ten ? "T" : ((int)c.rank).ToString())
+            + (c.suit == Suit.Clubs ? "C" : c.suit == Suit.Diamonds ? "D" : c.suit == Suit.Hearts ? "H" : "S");
+
+        //  the twenty cards the defence still holds, derived rather than typed: everything neither in
+        //  a declaring hand nor already played
+        private static readonly string[] RunDefenderCards =
+            "SHDC".AsEnumerable().SelectMany(s => "23456789TJQKA".Select(r => $"{r}{s}"))
+                .Except(Packed(RunSouthHand).Concat(Packed(RunNorthHand)).Concat(RunPlayed)).ToArray();
+
+        private static string AskRunning(int shift, bool leakDefenders)
+        {
+            var declarerSeat = (2 + shift) % 4;
+            var dummySeat = (0 + shift) % 4;
+            var contract = new DeclareBid(1, Suit.Unknown);
+            var bot = new BridgeBot(new BridgeOptions(), Suit.Unknown);
+
+            var players = Enumerable.Range(0, 4).Select(offset =>
+            {
+                //  the actor must come first: the card state treats players[0] as the seat being asked
+                var seat = (declarerSeat + offset) % 4;
+                if (seat == declarerSeat)
+                    return new TestPlayer(bid: contract, hand: RunSouthHand, cardsTaken: RunSouthTaken, seat: seat)
+                    { BidHistory = new List<int> { contract } };
+                if (seat == dummySeat)
+                    return new TestPlayer(bid: BidBase.Dummy, hand: RunNorthHand, cardsTaken: RunNorthTaken, seat: seat)
+                    { BidHistory = new List<int> { BidBase.Pass } };
+
+                //  split the hidden twenty deterministically between the two defenders by their offset
+                //  from declarer, so rotation moves the same cards with the same relative seats
+                var defenderHalf = offset == 1 ? 0 : 1;
+                var hand = leakDefenders
+                    ? string.Concat(RunDefenderCards.Where((c, i) => i % 2 == defenderHalf))
+                    : UnknownHand;
+                return new TestPlayer(bid: BridgeBid.Defend, hand: hand, cardsTaken: "", seat: seat)
+                { BidHistory = new List<int> { BidBase.Pass } };
+            }).ToList();
+
+            var state = new TestCardState<BridgeOptions>(bot, players, "")
+            {
+                cardsPlayedInOrder = string.Concat(RunPlayed.Select((c, i) => $"{(declarerSeat + i) % 4}{c}")),
+                trumpSuit = Suit.Unknown
+            };
+            return Short(bot.SuggestNextCard(state));
+        }
+
+        [TestMethod]
+        public void RunningSuit_FiringNode_CashesTheTopOfTheFreeSuit()
+        {
+            Assert.AreEqual(20, RunDefenderCards.Length, "twenty cards are still out with the defence");
+
+            var card = AskRunning(shift: 0, leakDefenders: false);
+
+            //  the branch exists because the suit owes nothing, so the point of it is to take the winners
+            //  now, from the top, in the hand that holds them
+            Assert.AreEqual("AS", card,
+                "at the captured zero-concession node the engine must cash its running spade honour; " +
+                $"it played {card}");
+        }
+
+        [TestMethod]
+        public void RunningSuit_FiringNode_IsInvariantUnderFourSeatRotation()
+        {
+            var baseCard = AskRunning(0, false);
+            Assert.AreEqual("AS", baseCard, "the node must still be firing before rotation proves anything");
+
+            //  every seat moves by k; the cards, the contract, the trick record and which hand is long
+            //  all stay where they are relative to each other, so the answer must not move
+            for (var shift = 1; shift <= 3; shift++)
+                Assert.AreEqual(baseCard, AskRunning(shift, false),
+                    $"rotating every seat by {shift} is the same logical position, but the running-suit " +
+                    $"branch answered {AskRunning(shift, false)} instead of {baseCard}");
+        }
+
+        [TestMethod]
+        public void RunningSuit_FiringNode_IsUnchangedByTheDefendersConcealedCards()
+        {
+            var honest = AskRunning(0, leakDefenders: false);
+            var leaked = AskRunning(0, leakDefenders: true);
+
+            //  non-vacuity: the leaked variant really does put twenty real cards into the two defender
+            //  slots, so agreement is evidence and not two identical requests
+            Assert.AreEqual(20, string.Concat(RunDefenderCards).Length / 2, "the leak pool is the hidden twenty");
+            Assert.AreEqual(honest, leaked,
+                "the zero-concession branch changed its answer once the defenders' hidden hands were " +
+                "supplied, meaning it reads information a real declaring pair does not have");
         }
     }
 }

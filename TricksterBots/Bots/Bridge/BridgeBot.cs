@@ -6,7 +6,7 @@ using TricksterBots.Bots.Bridge;
 
 namespace Trickster.Bots
 {
-    public class BridgeBot : BaseBot<BridgeOptions>
+    public partial class BridgeBot : BaseBot<BridgeOptions>
     {
         internal static readonly Dictionary<Suit, int> suitRank = new Dictionary<Suit, int>
         {
@@ -1412,7 +1412,16 @@ namespace Trickster.Bots
 
                 if (CanSeeHand(players, player, partner))
                 {
-                    //  we can see our partner's hand
+                    //  we can see our partner's hand, so this is the declaring side
+
+                    //  Notrump is made by establishing a long suit, not by cashing the honours we
+                    //  already own, so the planner is asked before anything else below. It answers
+                    //  null unless the length really converts into cashable winners, the concessions
+                    //  are affordable and the long hand keeps an entry - so every "no" leaves the
+                    //  existing lead untouched, and a suited contract is refused at its own guard.
+                    var developingLead = TryGetNtDevelopmentLead(player, partner, legalCards, cardsPlayed);
+                    if (developingLead != null)
+                        return developingLead;
 
                     //  check if partner has any boss cards
                     var partnerBossCards = new Hand(partner.Hand).Where(c => IsCardHigh(c, cardsPlayed.Concat(new Hand(player.Hand))))

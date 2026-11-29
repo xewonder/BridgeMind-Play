@@ -38,7 +38,6 @@ const requests = [];
 const index = [];
 
 for (const b of boards) {
-  const cards = pbnCards(b.hands);
   for (const [contract, trump] of CONTRACTS) {
     for (let d = 0; d < 4; d++) {
       const leaderIdx = (d + 3) % 4;                    //  declarer's LHO always opens
@@ -47,8 +46,14 @@ for (const b of boards) {
       const held = b.hands[leader];
       for (const lead of held) {
         //  TAB-separated: the cards string contains spaces by design (PBN separates the four hands
-        //  with spaces), so a space-delimited protocol cannot carry it
-        requests.push(["C", cards, trump, leaderIdx, lead].join("\t"));
+        //  with spaces), so a space-delimited protocol cannot carry it.
+        //
+        //  dealPBN.remainCards means the cards STILL HELD. The led card has been played, so it must be
+        //  removed from the leader's holding and appear only as the first entry of the current trick.
+        //  The first lead table left it in and reported a spread of exactly 0.00 tricks across 896
+        //  positions - impossible in bridge, and this tool's bug rather than the library's.
+        const after = { ...b.hands, [leader]: held.filter((c) => c !== lead) };
+        requests.push(["C", pbnCards(after), trump, leaderIdx, lead].join("\t"));
         index.push({ board: b.number, contract, strain: trump === 4 ? "NT" : PBN_GROUPS[trump], declarer, leader, lead });
       }
     }
@@ -143,6 +148,25 @@ if (drift.length) {
 }
 
 //  quick sanity so a nonsense table is obvious in the log rather than only in the join
+//  A table where every legal lead in every position gives the same answer is not a measurement, it is
+//  a broken probe - which is exactly what happened the first time. Refuse rather than publish it.
+{
+  const per = {};
+  for (const r of rows.slice(1)) {
+    const f = r.split(",");
+    const k = `${f[0]}|${f[1]}|${f[3]}`;
+    (per[k] ??= []).push(Number(f[7]));
+  }
+  const spread = Object.values(per).map((v) => Math.max(...v) - Math.min(...v));
+  const meanSpread = spread.reduce((a, b) => a + b, 0) / (spread.length || 1);
+  const flat = spread.filter((s) => s === 0).length;
+  console.log(`lead-value spread: mean ${meanSpread.toFixed(2)} tricks, ${flat}/${spread.length} positions flat`);
+  if (meanSpread <= 0) {
+    console.error("::error:: every lead gives the same value - the current-trick encoding is wrong, not the defence");
+    process.exit(1);
+  }
+}
+
 const numeric = rows.slice(1).map((r) => r.split(","));
 const byContract = {};
 for (const r of numeric) {

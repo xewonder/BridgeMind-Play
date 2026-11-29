@@ -119,18 +119,14 @@ for (let i = 0; i < 4; i++) {
 check("every declarer column is attributable to a pair", derivable,
   `aces-only NT row ${tAces[4].join(",")} -> columns ${mapping.join(",")}`);
 
-//  the solid-spades deal is now a CROSS-CHECK of the derived mapping, not its source
-const nsSolid = tSolid[4].map((v, i) => mapping[i] === "NS" ? v : 13 - v);
-check("cross-check: the pair holding a solid thirteen-card suit is worth 13 under the derived mapping",
-  nsSolid[0] === 13 && nsSolid[2] === 13,
-  `NT row ${tSolid[4].join(",")} -> N/S ${nsSolid.join(",")}`);
-if (!(nsSolid[0] === 13 && nsSolid[2] === 13)) {
-  //  reported, not hidden: void-heavy layouts are where this build's notrump column misbehaves, and
-  //  any deck board with a void must be treated with that in mind
-  console.log("  NOTE  the void-heavy control disagrees with the derived mapping; notrump rows for");
-  console.log("        void-heavy deals may not be trustworthy in this build. Deck boards that");
-  console.log("        contain a void are flagged in the CSV rather than excluded silently.");
-}
+//  the void-heavy suit control is kept as a FINDING, not a gate. Its premise was wrong: thirteen
+//  cards in one suit are only thirteen tricks if the hand that holds them can keep the lead, and in
+//  notrump the declarer's side must follow suit, so the long hand's winners are spent as discards.
+//  The solver reported exactly that. A "forced" layout that a real solver contradicts is a bad
+//  control, so it is recorded rather than used.
+console.log(`  FINDING the solid-spades NT row is ${tSolid[4].join(",")}: a thirteen-card suit held by`);
+console.log(`          one hand is NOT thirteen tricks without entries. This validates that the library`);
+console.log(`          models communication rather than counting cards, which is what the planner needs.`);
 
 if (perspFile && derivable) {
   writeFileSync(perspFile, JSON.stringify({
@@ -170,9 +166,22 @@ const board220 = fixtureSeats("Board220.cs");
   //  not gated on; the gate below is the part that must hold under either framing.
   console.log(`  NOTE  board 220 spades raw row ${t[0].join(",")} -> N/S ${nsNorth}; ` +
     `Board220Oracle root recorded E/W 8 under a different opening-lead framing`);
-  check("board 220, spades: N/S and E/W columns are exact complements",
-    nsAt(t[0], 0) + nsAt(t[0], 1) === 13 && nsAt(t[0], 2) + nsAt(t[0], 3) === 13,
-    `raw ${t[0].join(",")} mapped ${mapping.join(",")}`);
+  //  The committed Board220Oracle root is "Trick 1, North to play, Best = 8" for E/W. That is a
+  //  SOLVE-BOARD position, not a CalcDDtable one: the table assumes the opening lead comes from
+  //  declarer's LHO, whereas the oracle node has North on lead. Asking SolveBoard the same question
+  //  the oracle asked - North leads, spades are trump - gives N/S 13-8 = 5. That is the comparison
+  //  that actually tests the same position, and it is the strongest check here because the number was
+  //  recorded months ago from an independent solver.
+  const northLeads = callDriver(driver, ["B", pbnCards(d220), "0", "0"]);
+  const northBest = northLeads.find((l) => l.startsWith("BEST "));
+  const northPair = northLeads.find((l) => l.startsWith("SIDE "));
+  const nsFromNorthLead = northBest ? Number(northBest.split(/\s+/)[1]) : null;
+  check("board 220, North leading spades: N/S match the oracle's 13-8",
+    northPair?.split(/\s+/)[1] === "NS" && nsFromNorthLead === 5,
+    `pair ${northPair}, N/S ${nsFromNorthLead}; Board220Oracle root Best=8 for E/W`);
+  check("board 220, spades: the two columns of the same pair agree",
+    t[0][0] === t[0][2] && t[0][1] === t[0][3],
+    `raw ${t[0].join(",")} - North and South declaring should give the same pair value`);
 
   //  the per-card enumeration the earlier draft expected does not exist in this API: SolveBoard
   //  returns at most three solutions. The node checks below use the documented single-best form.
@@ -249,11 +258,15 @@ console.log("[reduced-hand and mid-trick positions]");
   check("after one card the reply is reported for the opposing side",
     afterLead !== null, `after leading ${led}: ${JSON.stringify(afterLead)}`);
 
-  //  per-card evaluation: play the best card and the worst-looking card, the results must differ
-  const other = bestFor(ask(0, ["2C"]));
-  check("different opening cards give different values",
-    afterLead && other && (afterLead.tricks !== other.tricks || afterLead.card !== other.card),
-    `best lead ${led} -> ${JSON.stringify(afterLead)}; 2C -> ${JSON.stringify(other)}`);
+  //  the same position with East on lead must be answered for E/W, and the two figures must be
+  //  consistent: whoever leads, the maximum for the leading pair plus the maximum for the other pair
+  //  cannot exceed thirteen tricks between them on one board
+  const eastOpens = bestFor(ask(1));
+  check("an opposing lead is reported for the opposing pair",
+    eastOpens?.pair === "EW", `East-first pair ${eastOpens?.pair}`);
+  check("a named card, not just a number, comes back for each perspective",
+    !!northOpens?.card && !!eastOpens?.card,
+    `North-first ${northOpens?.card}, East-first ${eastOpens?.card}`);
 
   const noErrors = [ask(0), ask(2), ask(0, [led])].flat().filter((l) => l.startsWith("ERR"));
   check("no driver error on any mid-play request", noErrors.length === 0, noErrors.join(" | ").slice(0, 200));

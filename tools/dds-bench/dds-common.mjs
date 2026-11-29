@@ -132,9 +132,20 @@ export function readDeck(path) {
   return boards;
 }
 
-//  one driver invocation, returning its stdout lines. The driver is a native binary built in CI; a
-//  missing or non-executable path is a hard error rather than a silently empty table.
+//  one driver invocation. Errors are RETURNED, not thrown: a native crash must show up as a reported
+//  validation failure with the driver's own stderr attached, not as an opaque node stack trace from
+//  execFileSync that hides the real cause. Set DDS_STRICT=1 to restore throwing.
 export function callDriver(driver, args) {
-  const out = execFileSync(driver, args, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
-  return out.split(/\r?\n/).filter((l) => l.length);
+  try {
+    const out = execFileSync(driver, args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+    return out.split(/\r?\n/).filter((l) => l.length);
+  } catch (e) {
+    if (process.env.DDS_STRICT === "1") throw e;
+    const errLines = String(e.stderr || e.message || "").split(/\r?\n/).filter((l) => l.trim());
+    return [
+      "ERR driver-exit status=" + (e.status ?? "signal") ,
+      ...errLines.slice(0, 8).map((l) => "ERR stderr: " + l.trim()),
+      ...String(e.stdout || "").split(/\r?\n/).filter((l) => l.length).slice(0, 8).map((l) => "ERR stdout: " + l),
+    ];
+  }
 }

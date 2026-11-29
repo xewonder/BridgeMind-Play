@@ -113,6 +113,20 @@ jobs:
           test -x ./driver
           echo "DRIVER=$PWD/driver" | tee -a "$GITHUB_ENV"
 
+      - name: Probe the driver once before the gate
+        run: |
+          cd "$RUNNER_TEMP"
+          set +e
+          #  a deal where each player holds exactly one complete suit, so the answer is known from the
+          #  card placement alone: North-South own spades and diamonds and can cash thirteen tricks.
+          #  Printed in full, this also reveals directly which pair each declarer column describes.
+          echo "--- legal four-suit deal ---"
+          ./driver T "N:AKQJT98765432... E:.AKQJT98765432.. S:..AKQJT98765432. W:...AKQJT98765432"
+          echo "exit=$?"
+          echo "--- deliberately malformed deal, must report ERR not crash ---"
+          ./driver T "N:AKQ. E:AKQ. S:AKQ. W:AKQ."
+          echo "exit=$?"
+
       - name: Validation gate - nothing may be quoted until this is green
         run: |
           #  pipefail matters here: without it a crashing validator looks like a passing one, because

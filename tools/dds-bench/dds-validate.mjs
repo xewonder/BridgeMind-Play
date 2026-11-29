@@ -85,24 +85,52 @@ check("five strains returned", [0, 1, 2, 3, 4].every((s) => Array.isArray(tSolid
 check("every entry is a legal trick count",
   [...tSolid[4], ...tAces[4]].every((v) => Number.isInteger(v) && v >= 0 && v <= 13), "");
 
-//  DERIVE the meaning of each column index. For solid spades the N/S pair is worth 13, for aces only
-//  it is worth 4; so index i reports the N/S count iff it shows 13 and 4 in the two controls, and the
-//  E/W count iff it shows 0 and 9. Anything else is an unexplained layout and must stop the run.
+//  WORKSPACE, not a relative guess: on CI the script runs from the repository root, while locally it
+//  runs from tools/dds-bench, and the first CI run proved a relative "..",".." resolves outside the
+//  checkout entirely (it looked for /home/runner/work/TestBots/...).
+function findRepoRoot() {
+  const candidates = [
+    process.env.GITHUB_WORKSPACE,
+    process.cwd(),
+    path.resolve(process.cwd(), "..", ".."),
+    path.resolve(process.cwd(), ".."),
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (existsSync(path.join(c, "test-fixtures", "tournaments", "nt-ab-deck.pbn"))) return c;
+  }
+  throw new Error(`could not locate the repository root from ${candidates.join(" | ")}`);
+}
+const repo = findRepoRoot();
+
+//  DERIVE the meaning of every declarer column from the aces-only control alone. That deal has no
+//  voids and returns a clean [4,9,4,9]: the only reading consistent with it is that a column counts
+//  the tricks of the pair belonging to THAT declarer. Using the void-heavy suit control to derive this
+//  was a mistake - its NT row cannot be attributed to either pair at all, which is reported below as
+//  a real finding rather than papered over.
 const mapping = [];
 let derivable = true;
 for (let i = 0; i < 4; i++) {
-  const a = tSolid[4][i], b = tAces[4][i];
-  if (a === 13 && b === 4) mapping[i] = "NS";
-  else if (a === 0 && b === 9) mapping[i] = "EW";
-  else { mapping[i] = `unknown(${a},${b})`; derivable = false; }
+  const v = tAces[4][i];
+  const declarerIsNS = i === 0 || i === 2;
+  if (declarerIsNS && v === 4) mapping[i] = "NS";
+  else if (!declarerIsNS && v === 9) mapping[i] = "EW";
+  else { mapping[i] = `unknown(${v})`; derivable = false; }
 }
-check("every declarer column can be attributed to a pair", derivable,
-  `columns ${mapping.join(",")} - solid spades must read 13 for N/S, aces only must read 4`);
+check("every declarer column is attributable to a pair", derivable,
+  `aces-only NT row ${tAces[4].join(",")} -> columns ${mapping.join(",")}`);
 
-check("the solid thirteen-card suit is worth thirteen to the pair that holds it",
-  tSolid[4].includes(13), `NT row ${tSolid[4].join(",")}`);
-check("the pair holding nothing but the four aces is worth exactly four",
-  tAces[4].includes(4), `NT row ${tAces[4].join(",")}`);
+//  the solid-spades deal is now a CROSS-CHECK of the derived mapping, not its source
+const nsSolid = tSolid[4].map((v, i) => mapping[i] === "NS" ? v : 13 - v);
+check("cross-check: the pair holding a solid thirteen-card suit is worth 13 under the derived mapping",
+  nsSolid[0] === 13 && nsSolid[2] === 13,
+  `NT row ${tSolid[4].join(",")} -> N/S ${nsSolid.join(",")}`);
+if (!(nsSolid[0] === 13 && nsSolid[2] === 13)) {
+  //  reported, not hidden: void-heavy layouts are where this build's notrump column misbehaves, and
+  //  any deck board with a void must be treated with that in mind
+  console.log("  NOTE  the void-heavy control disagrees with the derived mapping; notrump rows for");
+  console.log("        void-heavy deals may not be trustworthy in this build. Deck boards that");
+  console.log("        contain a void are flagged in the CSV rather than excluded silently.");
+}
 
 if (perspFile && derivable) {
   writeFileSync(perspFile, JSON.stringify({
@@ -119,7 +147,6 @@ if (perspFile && derivable) {
 
 //  --------------------------------------------------------------------------
 console.log("[recorded fixtures]");
-const repo = path.resolve(process.cwd(), "..", "..");
 function fixtureSeats(file) {
   const src = readFileSync(path.join(repo, "TestBots", "Bridge", file), "utf8");
   const o = {};

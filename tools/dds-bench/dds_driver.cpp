@@ -205,9 +205,12 @@ void HandleBatch() {
         if (line.empty()) continue;
         if (line[0] == '#') { std::printf("#%s\n", line.c_str() + 1); std::fflush(stdout); continue; }
 
+        //  TAB-separated, not space-separated: a PBN cards string is legitimately
+        //  "N:... E:... S:... W:..." and contains spaces, so splitting on spaces shredded every
+        //  request the first leads run sent (11,648 rejects, 0 answers).
         std::vector<std::string> parts;
         size_t pos = 0;
-        while ((pos = line.find(' ')) != std::string::npos) {
+        while ((pos = line.find('\t')) != std::string::npos) {
             parts.push_back(line.substr(0, pos));
             line.erase(0, pos + 1);
         }

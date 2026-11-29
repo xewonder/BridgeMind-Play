@@ -46,7 +46,9 @@ for (const b of boards) {
       const declarer = SEAT_NAMES[d];
       const held = b.hands[leader];
       for (const lead of held) {
-        requests.push(`C ${cards} ${trump} ${leaderIdx} ${lead}`);
+        //  TAB-separated: the cards string contains spaces by design (PBN separates the four hands
+        //  with spaces), so a space-delimited protocol cannot carry it
+        requests.push(["C", cards, trump, leaderIdx, lead].join("\t"));
         index.push({ board: b.number, contract, strain: trump === 4 ? "NT" : PBN_GROUPS[trump], declarer, leader, lead });
       }
     }

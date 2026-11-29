@@ -1,0 +1,115 @@
+#  Development-only double-dummy benchmark. Manual dispatch, read-only, no credentials, no deploy.
+#
+#  WHY A LINUX RUNNER. Every option on the development host failed for a measured reason: the official
+#  DDS Windows releases ship x86 binaries (PE machine 0x014C) and the host is ARM64; there is no C++
+#  toolchain here (cl, clang, g++, cmake all absent); @bridge-tools/dd 0.2.2 errors on 26 of 56 boards,
+#  leaks state between calls and ignores its trick argument; and the in-house JavaScript minimax
+#  exhausts a 3.7 GB heap on a single 13-card board. A Linux runner has g++, and this repository is
+#  public, so hosted minutes cost nothing.
+#
+#  DDS IS AN OFFLINE EVALUATOR. Nothing in this workflow reaches the playing engine: no concealed
+#  hands, no double-dummy recommendations, no production dependency changes.
+name: dds-benchmark (manual, dev-only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      deck:
+        description: "Deck in this repository to evaluate"
+        required: false
+        default: "test-fixtures/tournaments/nt-ab-deck.pbn"
+        type: string
+
+#  Nothing here writes to the repository, deploys anything, or reads a secret.
+permissions:
+  contents: read
+
+concurrency:
+  group: dds-benchmark
+  cancel-in-progress: false
+
+jobs:
+  dds:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    env:
+      #  Immutable pins. Tags can be re-pointed; commit SHAs cannot. Resolved on 2026-11-29 from the
+      #  upstream tag v2.9.0 (chosen over v3.1.1 because 3.x requires Bazel plus a pinned LLVM
+      #  toolchain, which is more infrastructure than an offline benchmark justifies).
+      DDS_SHA: 8d75755c8df81999557758c9757514edb94017bc
+      DDS_TAG: v2.9.0
+
+    steps:
+      #  actions pinned to commit SHAs rather than moving tags
+      - name: Check out this repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Show runner and toolchain
+        run: |
+          uname -m
+          g++ --version | head -1
+          node --version
+
+      - name: Fetch the pinned upstream DDS commit
+        working-directory: ${{ runner.temp }}
+        run: |
+          git init dds >/dev/null
+          git -C dds remote add origin https://github.com/dds-bridge/dds.git
+          git -C dds fetch --depth 1 origin "$DDS_SHA"
+          git -C dds checkout --detach FETCH_HEAD
+          test "$(git -C dds rev-parse HEAD)" = "$DDS_SHA"
+          echo "verified upstream commit: $(git -C dds rev-parse HEAD)"
+
+      - name: Build the native library with the documented Linux makefile
+        working-directory: ${{ runner.temp }}
+        run: |
+          ls dds/src/Makefiles
+          make -C dds/src/Makefiles -f Makefile_linux_static -j"$(nproc)" 2>&1 | tail -30
+          lib="$(find dds -name '*.a' | head -1)"
+          if [ -z "$lib" ]; then
+            echo "::error::the documented build produced no static library"
+            find dds -maxdepth 4 \( -name '*.a' -o -name '*.o' \) | head -20
+            exit 1
+          fi
+          echo "DDS_LIB=$(realpath "$lib")" | tee -a "$GITHUB_ENV"
+          echo "DDS_ROOT=$(realpath dds)" | tee -a "$GITHUB_ENV"
+
+      - name: Build the PBN driver against the verified headers
+        working-directory: ${{ runner.temp }}
+        run: |
+          cp "$GITHUB_WORKSPACE/tools/dds-bench/dds_driver.cpp" driver.cpp
+          g++ -O2 -std=c++11 -I "$DDS_ROOT/include" driver.cpp "$DDS_LIB" -lpthread -o driver
+          test -x ./driver
+          echo "DRIVER=$PWD/driver" | tee -a "$GITHUB_ENV"
+
+      - name: Validation gate - nothing may be quoted until this is green
+        run: |
+          node tools/dds-bench/dds-validate.mjs --driver "$DRIVER" \
+            --out "$RUNNER_TEMP/validation.txt" \
+            --perspective "$RUNNER_TEMP/perspective.json" \
+            2>&1 | tee "$RUNNER_TEMP/validation.log"
+          if grep -q '^FAIL' "$RUNNER_TEMP/validation.txt"; then
+            echo "::error::double-dummy validation failed - see the validation artifact"
+            exit 1
+          fi
+
+      - name: Benchmark full boards and mid-play nodes
+        run: |
+          node tools/dds-bench/dds-bench.mjs --driver "$DRIVER" \
+            --deck "${{ inputs.deck }}" \
+            --csv "$RUNNER_TEMP/dd-dds.csv" \
+            --perspective "$RUNNER_TEMP/perspective.json"
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dds-benchmark-output
+          path: |
+            ${{ runner.temp }}/validation.txt
+            ${{ runner.temp }}/validation.log
+            ${{ runner.temp }}/perspective.json
+            ${{ runner.temp }}/dd-dds.csv
+          if-no-files-found: warn
+          retention-days: 30

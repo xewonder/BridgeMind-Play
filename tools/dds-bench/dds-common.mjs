@@ -1,0 +1,140 @@
+//  Shared helpers for the DDS benchmark scripts.
+//
+//  The seat and suit mapping lives here ONCE, because the previous tooling got its numbers wrong by
+//  disagreeing with itself about them in three places. The card numbering mirrors dds_driver.cpp and is
+//  asserted by dds-validate.mjs rather than trusted.
+
+import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+
+export const SEAT_NAMES = ["North", "East", "South", "West"];
+export const CODES = { North: "N", East: "E", South: "S", West: "W" };
+export const RANKS = "23456789TJQKA";
+
+//  DDS order for PBN groups is S.H.D.C and its suit index order is S,H,D,C - the same order the
+//  C# replay harness uses. If these ever drift, the validation gate reddens.
+export const PBN_GROUPS = ["S", "H", "D", "C"];
+
+export function seatIndex(name) {
+  const i = SEAT_NAMES.indexOf(name);
+  if (i < 0) throw new Error(`unknown seat ${name}`);
+  return i;
+}
+export function seatAt(i) { return SEAT_NAMES[((i % 4) + 4) % 4]; }
+
+export function cardNumber(token) {
+  const rank = RANKS.indexOf(token[0]);
+  const suit = PBN_GROUPS.indexOf(token[1]);
+  if (rank < 0 || suit < 0) throw new Error(`bad card ${token}`);
+  return 1 + suit * 13 + rank;                 //  DDS: 1..52, spades first
+}
+
+export function numberToToken(number) {
+  if (number < 1 || number > 52) return null;
+  const suit = Math.floor((number - 1) / 13);
+  const rank = (number - 1) % 13;
+  return RANKS[rank] + PBN_GROUPS[suit];
+}
+
+//  "N:AK3.Q2.5.KQJ43" plus three unprefixed hands -> { North: [...], ... } rank+suit tokens
+export function parseDeal(text, label = "deal") {
+  const hands = { North: [], East: [], South: [], West: [] };
+  const tokens = text.trim().split(/\s+/);
+  if (tokens.length !== 4) throw new Error(`${label}: a deal line has four hands, got ${tokens.length}`);
+  tokens.forEach((token, i) => {
+    let seat = SEAT_NAMES[i];
+    if (token.length > 1 && token[1] === ":") {
+      const letter = "NESW".indexOf(token[0].toUpperCase());
+      if (letter < 0) throw new Error(`${label}: bad seat prefix ${token[0]}`);
+      seat = SEAT_NAMES[letter];
+      token = token.slice(2);
+    }
+    const groups = token.split(".");
+    if (groups.length !== 4) throw new Error(`${label}: a hand is S.H.D.C, got "${token}"`);
+    groups.forEach((ranks, s) => {
+      if (ranks === "-" || ranks === "") return;
+      for (const r of ranks) {
+        if (!RANKS.includes(r)) throw new Error(`${label}: bad rank ${r}`);
+        hands[seat].push(`${r}${PBN_GROUPS[s]}`);
+      }
+    });
+  });
+  return hands;
+}
+
+export function assertLegalDeal(hands, label) {
+  const all = Object.values(hands).flat();
+  const unique = new Set(all);
+  if (unique.size !== 52 || all.length !== 52)
+    throw new Error(`${label}: not 52 distinct cards (${all.length} / ${unique.size})`);
+  for (const [seat, cards] of Object.entries(hands))
+    if (cards.length !== 13) throw new Error(`${label}: ${seat} holds ${cards.length} cards`);
+  return hands;
+}
+
+//  PBN hand text for one seat, S.H.D.C order, "-" for a void
+export function pbnHand(seat, hands) {
+  const groups = PBN_GROUPS.map((s) => {
+    const ranks = hands[seat]
+      .filter((c) => c[1] === s)
+      .sort((a, b) => RANKS.indexOf(b[0]) - RANKS.indexOf(a[0]))
+      .map((c) => c[0])
+      .join("");
+    return ranks || "-";
+  });
+  return `${CODES[seat]}:${groups.join(".")}`;
+}
+
+//  one PBN string holding all four hands, exactly as ddTableDealPBN.cards and
+//  dealPBN.remainCards want it: "N:... E:... S:... W:...", void written as an empty group,
+//  S.H.D.C order, and it must stay inside the library's own 80-character field
+export function pbnCards(hands) {
+  const parts = SEAT_NAMES.map((seat) => {
+    const groups = PBN_GROUPS.map((g) => {
+      const ranks = hands[seat]
+        .filter((c) => c[1] === g)
+        .sort((a, b) => RANKS.indexOf(b[0]) - RANKS.indexOf(a[0]))
+        .map((c) => c[0])
+        .join("");
+      return ranks;                       //  an empty group is written as nothing, not "-"
+    });
+    return `${CODES[seat]}:${groups.join(".")}`;
+  });
+  const joined = parts.join(" ");
+  if (joined.length >= 80)
+    throw new Error(`PBN cards string is ${joined.length} chars, but the DDS fields are char[80]`);
+  return joined;
+}
+
+//  The deck is read the same way the C# harness reads it: blank-line-terminated records, first copy
+//  of a deal wins, identity is the ordinal of that first copy. A different rule here would silently
+//  join one board's engine row to another board's double-dummy value.
+export function readDeck(path) {
+  const blocks = readFileSync(path, "utf8").replace(/\r\n/g, "\n").split(/\n\s*\n/);
+  const seen = new Set();
+  const boards = [];
+  for (const block of blocks) {
+    const m = /^\[Deal "([^"]+)"\]/m.exec(block);
+    if (!m) continue;
+    const norm = m[1].replace(/\s+/g, "");
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    const hands = assertLegalDeal(parseDeal(m[1], `board ${boards.length + 1}`), `board ${boards.length + 1}`);
+    const dealer = /^\[Dealer "([NESW])"\]/m.exec(block);
+    boards.push({
+      number: boards.length + 1,
+      deal: m[1],
+      hands,
+      dealer: dealer ? SEAT_NAMES["NESW".indexOf(dealer[1].toUpperCase())] : "North",
+    });
+  }
+  if (boards.length < 4) throw new Error(`${path}: only ${boards.length} boards parsed`);
+  return boards;
+}
+
+//  one driver invocation, returning its stdout lines. The driver is a native binary built in CI; a
+//  missing or non-executable path is a hard error rather than a silently empty table.
+export function callDriver(driver, args) {
+  const out = execFileSync(driver, args, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+  return out.split(/\r?\n/).filter((l) => l.length);
+}

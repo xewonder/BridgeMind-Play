@@ -24,16 +24,25 @@ const csvPath = flag("--csv");
 const nodesPath = flag("--nodes");
 const nodeCsvPath = flag("--nodeCsv");
 
-//  whose tricks the columns count is DERIVED by dds-validate.mjs, never assumed here. If the file is
-//  absent the run refuses to guess.
+//  whose tricks each declarer column counts is DERIVED by dds-validate.mjs from two forced layouts,
+//  never assumed here. Without that file the run refuses to produce numbers at all.
 const perspPath = flag("--perspective");
 if (!perspPath || !existsSync(perspPath)) {
   console.error("--perspective must point at the file written by dds-validate.mjs; refusing to guess whose tricks are reported");
   process.exit(2);
 }
 const perspective = JSON.parse(readFileSync(perspPath, "utf8"));
-const nsColumns = perspective.northSouthTricks === true;
-console.log(`perspective: columns are ${nsColumns ? "North/South pair" : "declarer-relative"} tricks`);
+const columnPair = perspective.columnPair;
+if (!Array.isArray(columnPair) || columnPair.length !== 4 || columnPair.some((v) => v !== "NS" && v !== "EW")) {
+  console.error(`perspective.json is unusable: ${JSON.stringify(columnPair)}`);
+  process.exit(2);
+}
+console.log(`perspective: declarer columns ${columnPair.join(",")} (North,East,South,West)`);
+
+//  normalise any raw row to N/S tricks, then to declarer-side tricks on demand
+function nsTricks(row, declarerIdx) {
+  return columnPair[declarerIdx] === "NS" ? row[declarerIdx] : 13 - row[declarerIdx];
+}
 
 const boards = readDeck(deckPath);
 console.log(`deck: ${boards.length} boards from ${path.basename(deckPath)}`);
@@ -59,8 +68,8 @@ for (const b of boards) {
       const raw = t[strain][d];
       const declarerIsNS = d === 0 || d === 2;
       //  normalise so the CSV always states BOTH readings explicitly - no silent interpretation
-      const ns = nsColumns ? raw : (declarerIsNS ? raw : 13 - raw);
-      const declarer = nsColumns ? (declarerIsNS ? ns : 13 - ns) : raw;
+      const ns = nsTricks(t[strain], d);
+      const declarer = (declarerIsNS ? ns : 13 - ns);
       rows.push([b.number, STRAIN_NAMES[strain], SEAT_NAMES[d], declarer, 13 - declarer, ns, ""].join(","));
     }
   }
@@ -112,12 +121,11 @@ if (nodesPath && existsSync(nodesPath)) {
     const scores = nodes.map((n) => Number(n[3]));
     const rawBest = Math.max(...scores);
     const declarerIsNS = declarer === "North" || declarer === "South";
-    const bestForDeclarer = nsColumns ? (declarerIsNS ? rawBest : 13 - rawBest) : rawBest;
+    const bestForDeclarer = declarerIsNS ? rawBest : 13 - rawBest;
 
     const idx = nodes.findIndex((n) => n[2] === f[11]);
     const chosenRaw = idx >= 0 ? scores[idx] : null;
-    const chosen = chosenRaw === null ? "" :
-      (nsColumns ? (declarerIsNS ? chosenRaw : 13 - chosenRaw) : chosenRaw);
+    const chosen = chosenRaw === null ? "" : (declarerIsNS ? chosenRaw : 13 - chosenRaw);
 
     out.push([boardNo, contract, trickNo, asked, bestForDeclarer, chosen, f[11],
       idx >= 0 ? (chosenRaw === rawBest) : "card-not-legal", ""].join(","));

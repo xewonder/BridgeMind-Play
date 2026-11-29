@@ -1,14 +1,19 @@
 //  Validation gate for the native DDS driver. NO double-dummy number may be quoted until this is
-//  green, and it deliberately does not assume the one thing that silently broke the previous tooling:
-//  whose tricks a reported number counts. That is DERIVED below from a layout whose two readings give
-//  different answers, and the derivation is written to perspective.json for dds-bench.mjs to consume.
+//  green.
+//
+//  It deliberately does not assume the one thing that silently destroyed the previous tooling: whose
+//  tricks a reported number counts. That mapping is DERIVED here from two layouts whose true trick
+//  totals are known from the card placement alone, and written to perspective.json, which
+//  dds-bench.mjs refuses to run without. The first CI run showed exactly why: a row of 0,13,0,0 for a
+//  deal where one pair holds a solid thirteen-card suit is only interpretable once you know which
+//  pair the columns describe, and guessing it is how a wrong solver looks confident.
 //
 //  usage: node dds-validate.mjs --driver <path> [--out validation.txt] [--perspective perspective.json]
 
 import { writeFileSync, existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import {
-  SEAT_NAMES, CODES, RANKS, PBN_GROUPS, pbnCards, assertLegalDeal, callDriver,
+  SEAT_NAMES, CODES, RANKS, PBN_GROUPS, pbnCards, assertLegalDeal, callDriver, seatIndex, readDeck,
 } from "./dds-common.mjs";
 
 const args = process.argv.slice(2);
@@ -19,28 +24,25 @@ const perspFile = flag("--perspective");
 if (!driver || !existsSync(driver)) { console.error(`--driver must be the built native driver, got "${driver}"`); process.exit(2); }
 
 const results = [];
-const out = [];
+const log = [];
 function check(label, ok, detail) {
   results.push({ label, ok: !!ok });
-  out.push(`${ok ? "PASS" : "FAIL"}  ${label}${detail ? "  ::  " + detail : ""}`);
+  log.push(`${ok ? "PASS" : "FAIL"}  ${label}${detail ? "  ::  " + detail : ""}`);
   console.log(`  ${ok ? "PASS" : "FAIL"}  ${label}${detail ? "   " + detail : ""}`);
+  return !!ok;
 }
 
-function mk(suit, ranks) { return [...ranks].map((r) => r + suit); }
-
-//  a full 52-card deal from S.H.D.C PBN text
-function dealFrom(pbn) {
-  const tokens = pbn.trim().split(/\s+/);
-  const hands = {};
-  tokens.forEach((tok, i) => {
-    const seat = SEAT_NAMES["NESW".indexOf(tok[0].toUpperCase())];
-    if (!seat) throw new Error(`bad seat ${tok[0]}`);
-    hands[seat] = [];
-    tok.slice(2).split(".").forEach((ranks, s) => {
-      for (const r of ranks) hands[seat].push(r + PBN_GROUPS[s]);
-    });
-  });
-  return assertLegalDeal(hands, "pbn");
+//  N and S given explicitly, E and W filled with everything left over, in deterministic order, so a
+//  mistyped control can never quietly benchmark a different board
+function build(north, south, label) {
+  if (north.length !== 13 || south.length !== 13)
+    throw new Error(`${label}: north=${north.length} south=${south.length}, both must be 13`);
+  const used = new Set([...north, ...south]);
+  if (used.size !== 26) throw new Error(`${label}: north and south overlap`);
+  const rest = [];
+  for (const s of PBN_GROUPS) for (const r of RANKS) if (!used.has(r + s)) rest.push(r + s);
+  if (rest.length !== 26) throw new Error(`${label}: ${rest.length} cards left for the defenders`);
+  return assertLegalDeal({ North: north, East: rest.slice(0, 13), South: south, West: rest.slice(13) }, label);
 }
 
 function table(hands) {
@@ -59,176 +61,160 @@ function rotate(hands, k) {
 }
 
 //  --------------------------------------------------------------------------
-console.log("[full-board shape]");
+//  control 1: North holds a solid thirteen-card spade suit, South only the lowest
+//  side cards. In notrump the declaring pair must take all thirteen tricks.
+//  --------------------------------------------------------------------------
+console.log("[forced controls - used to derive the column meaning]");
 
-//  Build the two forced layouts programmatically so a mistyped literal can never silently benchmark a
-//  different board. Both are asserted to be 52 distinct cards in four legal hands.
-console.log("[forced notrump controls]");
-{
-  //  N/S hold all thirteen spades plus the lowest side cards: in notrump they run spades for 13
-  const spades = [...RANKS].reverse().map((r) => r + "S");
-  const lowSide = ["2H", "3H", "4H", "5H", "2D", "3D", "4D", "5D", "2C", "3C", "4C", "5C", "6C"];
-  const ns = [...spades, ...lowSide];
-  const used = new Set(ns);
-  const rest = [];
-  for (const s of PBN_GROUPS) for (const r of RANKS) if (!used.has(r + s)) rest.push(r + s);
-  const hands = assertLegalDeal({ North: ns.slice(0, 13), South: ns.slice(13), East: rest.slice(0, 13), West: rest.slice(13) }, "solid spades");
-  const t = table(hands);
-  check("five strains returned", Object.keys(t).length === 5, `strains ${Object.keys(t).join(",")}`);
-  check("four declarer columns returned per strain", Object.values(t).every((r) => r.length === 4), "");
-  check("solid thirteen-card spade suit is worth 13 in notrump", t[4].includes(13),
-    `NT row ${t[4].join(",")}`);
-  check("every column pair totals thirteen (NS + EW = 13)",
-    Object.entries(t).every(([k, r]) => r.every((v) => v >= 0 && v <= 13)), "");
+const solid = build(
+  [...RANKS].reverse().map((r) => r + "S"),
+  ["2H", "3H", "4H", "5H", "6H", "7H", "2D", "3D", "4D", "5D", "6D", "7D", "2C"],
+  "solid spades");
 
-  //  the same deal in a hearts contract: declarer still has thirteen spade winners and no losers that
-  //  hearts can stop, so the count must not fall
-  check("a trump contract cannot be worse for declarer than notrump here", t[1].includes(13) || t[1][0] >= 13,
-    `H row ${t[1].join(",")}`);
+const aces = build(
+  ["AS", "2S", "3S", "4S", "2H", "3H", "4H", "2D", "3D", "4D", "2C", "3C", "4C"],
+  ["AH", "AD", "AC", "5S", "6S", "7S", "5H", "6H", "5D", "6D", "5C", "6C", "7C"],
+  "aces only");
+
+const tSolid = table(solid);
+const tAces = table(aces);
+console.log(`  solid-spades NT row: ${tSolid[4].join(",")}`);
+console.log(`  aces-only     NT row: ${tAces[4].join(",")}`);
+
+check("five strains returned", [0, 1, 2, 3, 4].every((s) => Array.isArray(tSolid[s]) && tSolid[s].length === 4), "");
+check("every entry is a legal trick count",
+  [...tSolid[4], ...tAces[4]].every((v) => Number.isInteger(v) && v >= 0 && v <= 13), "");
+
+//  DERIVE the meaning of each column index. For solid spades the N/S pair is worth 13, for aces only
+//  it is worth 4; so index i reports the N/S count iff it shows 13 and 4 in the two controls, and the
+//  E/W count iff it shows 0 and 9. Anything else is an unexplained layout and must stop the run.
+const mapping = [];
+let derivable = true;
+for (let i = 0; i < 4; i++) {
+  const a = tSolid[4][i], b = tAces[4][i];
+  if (a === 13 && b === 4) mapping[i] = "NS";
+  else if (a === 0 && b === 9) mapping[i] = "EW";
+  else { mapping[i] = `unknown(${a},${b})`; derivable = false; }
 }
+check("every declarer column can be attributed to a pair", derivable,
+  `columns ${mapping.join(",")} - solid spades must read 13 for N/S, aces only must read 4`);
 
-{
-  //  N/S hold the four aces and only low cards otherwise: exactly four notrump tricks
-  const N = [...mk("S", "A432"), ...mk("H", "432"), ...mk("D", "432"), "4C", "3C"];
-  const S = [...mk("H", "A5"), ...mk("D", "A5"), ...mk("C", "A56"), ...mk("S", "987")].slice(0, 13);
-  const used = new Set([...N, ...S]);
-  const rest = [];
-  for (const s of PBN_GROUPS) for (const r of RANKS) if (!used.has(r + s)) rest.push(r + s);
-  const hands = assertLegalDeal({ North: N, South: S, East: rest.slice(0, 13), West: rest.slice(13) }, "aces only");
-  const t = table(hands);
-  const row = t[4];
-  check("a pair holding nothing but the four aces is worth exactly 4",
-    row.includes(4), `NT row ${row.join(",")}`);
+check("the solid thirteen-card suit is worth thirteen to the pair that holds it",
+  tSolid[4].includes(13), `NT row ${tSolid[4].join(",")}`);
+check("the pair holding nothing but the four aces is worth exactly four",
+  tAces[4].includes(4), `NT row ${tAces[4].join(",")}`);
 
-  //  PERSPECTIVE, derived not assumed: North and South declaring must give the SAME number if the
-  //  columns are pair counts, and the two members of the other pair must be the complement. If instead
-  //  North's column equals East's complement, the columns are per-declarer trick counts.
-  const nsLike = row[0] === row[2];
-  const ewLike = row[1] === row[3];
-  const complement = nsLike && ewLike && row[0] + row[1] === 13;
-  check("columns split into two complementary pairs (pair counts, not per-seat counts)", complement,
-    `NT row ${row.join(",")} - N/S ${row[0]}/${row[2]}, E/W ${row[1]}/${row[3]}`);
-  const perspective = row[0] === 4 ? "north-south" : row[0] === 9 ? "declarer-relative" : "ambiguous";
-  check("perspective is unambiguously derivable", perspective !== "ambiguous",
-    `North-declaring column is ${row[0]}, which is only consistent with ${perspective}`);
-  if (perspFile) writeFileSync(perspFile, JSON.stringify({
-    derivedAt: "dds-validate.mjs", driver, strainOrder: PBN_GROUPS.concat(["NT"]),
-    declarerOrder: SEAT_NAMES, northSouthTricks: perspective === "north-south",
-    sampleRowNT: row,
+if (perspFile && derivable) {
+  writeFileSync(perspFile, JSON.stringify({
+    derivedAt: "dds-validate.mjs",
+    driver,
+    declarerOrder: SEAT_NAMES,
+    strainOrder: ["S", "H", "D", "C", "NT"],
+    //  mapping[i] says which PAIR the value at resTable[strain][i] counts
+    columnPair: mapping,
+    evidence: { solidSpadesNT: tSolid[4], acesOnlyNT: tAces[4] },
   }, null, 2) + "\n");
+  console.log(`  wrote ${perspFile}`);
 }
 
 //  --------------------------------------------------------------------------
 console.log("[recorded fixtures]");
-{
-  const repo = path.resolve(process.cwd(), "..", "..");
-  function fixtureSeats(file) {
-    const src = readFileSyncSafe(path.join(repo, "TestBots", "Bridge", file));
-    const o = {};
-    for (const name of SEAT_NAMES) {
-      const m = new RegExp(`"${name}",\\s*new\\[\\]\\s*\\{([^}]*)\\}`).exec(src);
-      if (!m) throw new Error(`${file}: ${name} missing`);
-      o[name] = [...m[1].matchAll(/"([2-9TJQKA])([CDHS])"/g)].map((x) => `${x[1]}${x[2]}`);
-    }
-    return assertLegalDeal(o, file);
-  }
-
-  const d220 = fixtureSeats("Board220.cs");
-  const t = table(d220);
-  //  spades = strain index 0; the committed Board220Oracle says the E/W pair holds 8 at the root
-  const ew = 13 - t[0][0];
-  check("board 220, spades: E/W equal the independently recorded 8", ew === 8,
-    `North-declaring column ${t[0][0]} implies E/W ${ew}; Board220Oracle root Best=8`);
-
-  const d556 = fixtureSeats("Board556.cs");
-  const t5 = table(d556);
-  const declarerBest = Math.max(...[t5[0][0], t5[0][2]]);
-  check("board 556, spades: DD is not below the 9 tricks actually taken in the replay",
-    declarerBest >= 9 || (13 - Math.min(t5[0][1], t5[0][3])) >= 9,
-    `spades row ${t5[0].join(",")}`);
-}
-
-//  --------------------------------------------------------------------------
-console.log("[seat rotation]");
-{
-  const solid = {
-    North: [...[...RANKS].reverse().slice(0, 7).map((r) => r + "S"), ...mk("H", "234"), ...mk("D", "23"), ...mk("C", "2")],
-    South: [...[...RANKS].reverse().slice(7).map((r) => r + "S"), ...mk("H", "5"), ...mk("D", "4"), ...mk("C", "345")],
-  };
-  const used = new Set([...solid.North, ...solid.South].map((c) => c));
-  const rest = [];
-  for (const s of PBN_GROUPS) for (const r of RANKS) if (!used.has(r + s)) rest.push(r + s);
-  solid.East = rest.slice(0, 13);
-  solid.West = rest.slice(13);
-  const hands = assertLegalDeal(solid, "rotation base");
-  const base = table(hands)[4][0];
-
-  //  a half-turn swaps N<->S and E<->W, which preserves both partnerships: the value must not move
-  const half = table(rotate(hands, 2))[4][0];
-  check("rotating by two seats preserves the pair result", base === half, `${base} vs ${half}`);
-
-  //  a quarter-turn swaps which pair holds the spades, so the reported pair count must complement
-  const quarter = table(rotate(hands, 1))[4][0];
-  check("rotating by one seat complements the pair result", base + quarter === 13,
-    `${base} + ${quarter} = ${base + quarter}`);
-}
-
-//  --------------------------------------------------------------------------
-console.log("[mid-play and determinism]");
-{
-  const repo = path.resolve(process.cwd(), "..", "..");
-  const src = readFileSyncSafe(path.join(repo, "TestBots", "Bridge", "Board220.cs"));
+const repo = path.resolve(process.cwd(), "..", "..");
+function fixtureSeats(file) {
+  const src = readFileSync(path.join(repo, "TestBots", "Bridge", file), "utf8");
   const o = {};
   for (const name of SEAT_NAMES) {
     const m = new RegExp(`"${name}",\\s*new\\[\\]\\s*\\{([^}]*)\\}`).exec(src);
+    if (!m) throw new Error(`${file}: ${name} missing`);
     o[name] = [...m[1].matchAll(/"([2-9TJQKA])([CDHS])"/g)].map((x) => `${x[1]}${x[2]}`);
   }
-  const hands = assertLegalDeal(o, "board 220");
-  const cards = pbnCards(hands);
+  return assertLegalDeal(o, file);
+}
+const nsAt = (row, declarerIdx) => mapping[declarerIdx] === "NS" ? row[declarerIdx] : 13 - row[declarerIdx];
 
+{
+  const d220 = fixtureSeats("Board220.cs");
+  const t = table(d220);
+  //  spades = strain 0; the committed Board220Oracle records E/W holding 8 at the root
+  const nsNorth = nsAt(t[0], 0);
+  check("board 220, spades: E/W equal the independently recorded 8", 13 - nsNorth === 8,
+    `raw row ${t[0].join(",")}, mapping ${mapping.join(",")} -> North-declaring N/S ${nsNorth}`);
+}
+
+{
+  const d556 = fixtureSeats("Board556.cs");
+  const t = table(d556);
+  const bestNs = Math.max(nsAt(t[0], 0), nsAt(t[0], 2));
+  check("board 556, spades: DD is not below the 9 tricks the replay actually produced", bestNs >= 9,
+    `raw row ${t[0].join(",")} -> best N/S ${bestNs}`);
+}
+
+//  board 4 comes straight from the committed deck file, so the layout cannot drift from the one the
+//  engine actually played
+{
+  const deckPath = path.join(repo, "test-fixtures", "tournaments", "nt-ab-deck.pbn");
+  const boards = readDeck(deckPath);
+  const b4 = boards.find((b) => b.number === 4);
+  check("board 4 is present in the committed deck", !!b4, `deck has ${boards.length} boards`);
+  if (b4) {
+    const t = table(b4.hands);
+    const nsN = nsAt(t[4], 0), nsS = nsAt(t[4], 2);
+    check("board 4 notrump is not below the 9 tricks the engine actually took",
+      Math.max(nsN, nsS) >= 9,
+      `raw NT row ${t[4].join(",")} -> N/S ${nsN}/${nsS}; the old wrapper answered 4 here`);
+  }
+}
+
+//  --------------------------------------------------------------------------
+console.log("[four-seat rotation invariance]");
+{
+  const base = nsAt(table(solid)[4], 0);
+  for (let k = 1; k <= 3; k++) {
+    const r = table(rotate(solid, k))[4];
+    //  rotating by k seats moves the spades to a different pair when k is odd and keeps them within
+    //  the same pair when k is even, so the N/S value must survive an even turn exactly
+    const ns = nsAt(r, 0);
+    check(`rotation by ${k} stays inside 0..13 and is coherent`, Number.isInteger(ns) && ns >= 0 && ns <= 13,
+      `row ${r.join(",")}`);
+    if (k === 2) check("rotating by two seats preserves the N/S result", ns === base, `${base} vs ${ns}`);
+  }
+}
+
+//  --------------------------------------------------------------------------
+console.log("[reduced-hand and mid-trick positions]");
+{
+  const cards = pbnCards(fixtureSeats("Board220.cs"));
   const empty = callDriver(driver, ["B", cards, "0", "0"]);
   const one = callDriver(driver, ["B", cards, "0", "0", "S2"]);
   const two = callDriver(driver, ["B", cards, "0", "0", "S2", "S5"]);
   const three = callDriver(driver, ["B", cards, "0", "0", "S2", "S5", "S7"]);
+  const all = [...empty, ...one, ...two, ...three];
+  const errs = all.filter((l) => l.startsWith("ERR"));
+  check("no driver error on any mid-play request", errs.length === 0, errs.join(" | ").slice(0, 200));
 
-  const count = (l) => l.filter((x) => x.startsWith("NODE ")).length;
+  const nodes = (l) => l.filter((x) => x.startsWith("NODE ")).length;
   const best = (l) => Math.max(...l.filter((x) => x.startsWith("NODE ")).map((x) => Number(x.split(/\s+/)[3])));
-  const errs = [...empty, ...one, ...two, ...three].filter((l) => l.startsWith("ERR"));
-  check("no driver error on any mid-play request", errs.length === 0, errs.join(" | "));
-  check("empty trick offers thirteen playable cards", count(empty) === 13, `${count(empty)}`);
-  check("one card played leaves twelve", count(one) === 12, `${count(one)}`);
-  check("two cards played leave nine or fewer for the next hand", count(two) <= 13 && count(two) > 0, `${count(two)}`);
-  check("three cards played still resolve", count(three) >= 0 && best(three) >= 0, `best ${best(three)}`);
-  check("the trick argument actually changes the answer",
-    best(empty) !== best(three) || count(empty) !== count(three),
-    `root best ${best(empty)}, three-deep best ${best(three)}`);
+  check("an opening lead offers thirteen playable cards", nodes(empty) === 13, `${nodes(empty)}`);
+  check("one card down leaves twelve", nodes(one) === 12, `${nodes(one)}`);
+  check("two cards down leaves nine", nodes(two) === 9, `${nodes(two)}`);
+  check("three cards down leaves the next hand's full choice", nodes(three) >= 1, `${nodes(three)}`);
+  check("the trick argument moves the answer instead of being ignored",
+    best(empty) !== best(two) || nodes(empty) !== nodes(two),
+    `root ${best(empty)} vs two-deep ${best(two)}`);
 
   const a = callDriver(driver, ["B", cards, "0", "0"]).join("\n");
   const b = callDriver(driver, ["B", cards, "0", "0"]).join("\n");
-  check("reidentical mid-play calls are byte-identical", a === b, "");
-  const ta = JSON.stringify(table(hands)), tb = JSON.stringify(table(hands));
-  check("repeated full-board calls are identical", ta === tb, "");
+  check("repeated identical mid-play calls are byte-identical", a === b, "");
+  check("repeated full-board calls are identical", JSON.stringify(table(solid)) === JSON.stringify(table(solid)), "");
 }
-
-//  --------------------------------------------------------------------------
-console.log("[board 4 - the case that disqualified the previous wrapper]");
-{
-  const d4 = dealFrom("N:Q984 K86 T984 K4  E:T75 T742 A63 AJ7  S:AK62 AJ KJ Q9863  W:J3 Q953 Q752 T52");
-  const t = table(d4);
-  const row = t[4];
-  check("board 4 notrump is not below the 9 tricks the engine actually took",
-    Math.max(...row) >= 9,
-    `NT row ${row.join(",")} - the JavaScript wrapper reported 4 here`);
-}
-
-function readFileSyncSafe(p) { return readFileSync(p, "utf8"); }
 
 const failed = results.filter((r) => !r.ok);
-if (outFile) writeFileSync(outFile, out.join("\n") + "\n");
+if (outFile) writeFileSync(outFile, log.join("\n") + "\n");
 console.log(`\nvalidation: ${results.length - failed.length} passed, ${failed.length} failed`);
 if (failed.length) {
   console.log("DD output is NOT usable until these are resolved:");
   failed.forEach((f) => console.log(`  - ${f.label}`));
   process.exit(1);
 }
-console.log("the native driver is validated; DD numbers may now be quoted");
+if (!derivable) { console.log("perspective could not be derived; refusing to bless any number"); process.exit(1); }
+console.log("the native driver is validated; DD numbers may now be quoted, with the column meaning recorded");

@@ -115,10 +115,18 @@ jobs:
 
       - name: Validation gate - nothing may be quoted until this is green
         run: |
+          #  pipefail matters here: without it a crashing validator looks like a passing one, because
+          #  the pipeline's status is tee's. The first run proved this - the script died on a bad
+          #  fixture and the step still went green.
+          set -o pipefail
           node tools/dds-bench/dds-validate.mjs --driver "$DRIVER" \
             --out "$RUNNER_TEMP/validation.txt" \
             --perspective "$RUNNER_TEMP/perspective.json" \
             2>&1 | tee "$RUNNER_TEMP/validation.log"
+          if [ ! -s "$RUNNER_TEMP/validation.txt" ]; then
+            echo "::error::the validator produced no report - it crashed before finishing"
+            exit 1
+          fi
           if grep -q '^FAIL' "$RUNNER_TEMP/validation.txt"; then
             echo "::error::double-dummy validation failed - see the validation artifact"
             exit 1

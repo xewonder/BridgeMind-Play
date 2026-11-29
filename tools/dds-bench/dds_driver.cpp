@@ -192,6 +192,40 @@ void HandleCard(int argc, char** argv) {
     std::printf("FORSIDE %d\n", nextMax);
 }
 
+//  BATCH mode reads one request per line from stdin and answers on stdout, so thousands of opening
+//  leads can be evaluated in a single process. It exists because a fresh process per call costs
+//  seconds and a full lead table is ~10^4 positions. The state-leakage failure that disqualified the
+//  JavaScript wrapper makes this worth testing rather than assuming, so the caller repeats a known
+//  row at the end and compares - HandleBatch does not itself know which answers should repeat.
+void HandleBatch() {
+    std::string line;
+    long n = 0;
+    while (std::getline(std::cin, line)) {
+        if (line.empty()) continue;
+        if (line[0] == '#') { std::printf("#%s\n", line.c_str() + 1); std::fflush(stdout); continue; }
+
+        std::vector<std::string> parts;
+        size_t pos = 0;
+        while ((pos = line.find(' ')) != std::string::npos) {
+            parts.push_back(line.substr(0, pos));
+            line.erase(0, pos + 1);
+        }
+        parts.push_back(line);
+        if (parts.size() < 5 || parts[0] != "C") { std::printf("REJ %s\n", line.c_str()); continue; }
+
+        //  rebuild argv for HandleCard: it expects argv[2..] after the command word
+        std::vector<char*> argv;
+        argv.push_back(const_cast<char*>("driver"));
+        argv.push_back(const_cast<char*>("C"));
+        for (size_t i = 1; i < parts.size(); i++) argv.push_back(const_cast<char*>(parts[i].c_str()));
+        std::printf("REQ %ld %s\n", n, parts[4].c_str());
+        HandleCard((int)argv.size(), argv.data());
+        std::fflush(stdout);
+        n++;
+    }
+    std::printf("DONE %ld\n", n);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -208,6 +242,7 @@ int main(int argc, char** argv) {
     if (command == "T") HandleTable(argc, argv);
     else if (command == "B") HandleBoard(argc, argv);
     else if (command == "C") HandleCard(argc, argv);
+    else if (command == "BATCH") HandleBatch();
     else std::fprintf(stderr, "unknown command %s\n", command.c_str());
 
     FreeMemory();

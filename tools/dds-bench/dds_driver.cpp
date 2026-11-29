@@ -199,8 +199,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: driver T <cards> | driver B <cards> <trump> <first> [played...]\n");
         return 2;
     }
-    //  the upstream docs say this should always be called on Linux/Mac; 0 means auto-configure
-    SetMaxThreads(0);
+    //  The upstream docs say to call this on Linux/Mac. Passing 0 asks DDS to auto-configure, and the
+    //  static single-thread library then aborted with "Memory::GetPtr: 0 vs. 0" - a per-thread memory
+    //  pool sized to zero threads. One thread is what this one-shot process needs.
+    SetMaxThreads(1);
 
     const std::string command = argv[1];
     if (command == "T") HandleTable(argc, argv);

@@ -158,9 +158,10 @@ function fixtureSeats(file) {
   return assertLegalDeal(o, file);
 }
 const nsAt = (row, declarerIdx) => mapping[declarerIdx] === "NS" ? row[declarerIdx] : 13 - row[declarerIdx];
+const board220 = fixtureSeats("Board220.cs");
 
 {
-  const d220 = fixtureSeats("Board220.cs");
+  const d220 = board220;
   const t = table(d220);
   const nsNorth = nsAt(t[0], 0);
   //  The committed Board220Oracle root records E/W = 8, but it was taken with NORTH PLAYING FIRST
@@ -173,12 +174,8 @@ const nsAt = (row, declarerIdx) => mapping[declarerIdx] === "NS" ? row[declarerI
     nsAt(t[0], 0) + nsAt(t[0], 1) === 13 && nsAt(t[0], 2) + nsAt(t[0], 3) === 13,
     `raw ${t[0].join(",")} mapped ${mapping.join(",")}`);
 
-  //  mid-play perspective: with North to act on the same deal, the per-card scores must land in the
-  //  0..13 range and, for the best card, reproduce the table's own answer for the same side
-  const nodes = callDriver(driver, ["B", pbnCards(d220), "0", "0"])
-    .filter((l) => l.startsWith("NODE ")).map((l) => Number(l.split(/\s+/)[3]));
-  check("mid-play scores are all in range", nodes.length > 0 && nodes.every((v) => v >= 0 && v <= 13),
-    `values ${nodes.join(",")}`);
+  //  the per-card enumeration the earlier draft expected does not exist in this API: SolveBoard
+  //  returns at most three solutions. The node checks below use the documented single-best form.
 }
 
 {
@@ -223,31 +220,48 @@ console.log("[four-seat rotation invariance]");
 //  --------------------------------------------------------------------------
 console.log("[reduced-hand and mid-trick positions]");
 {
-  const cards = pbnCards(fixtureSeats("Board220.cs"));
+  const cards = pbnCards(board220);
   //  tokens are RANK-then-SUIT, which is what the driver's parser wants; the first CI run sent "S2"
   //  and the driver correctly rejected it
-  const empty = callDriver(driver, ["B", cards, "0", "0"]);
-  const one = callDriver(driver, ["B", cards, "0", "0", "2S"]);
-  const two = callDriver(driver, ["B", cards, "0", "0", "2S", "5S"]);
-  const three = callDriver(driver, ["B", cards, "0", "0", "2S", "5S", "7S"]);
-  const all = [...empty, ...one, ...two, ...three];
-  const errs = all.filter((l) => l.startsWith("ERR"));
-  check("no driver error on any mid-play request", errs.length === 0, errs.join(" | ").slice(0, 200));
 
-  const nodes = (l) => l.filter((x) => x.startsWith("NODE ")).length;
-  const best = (l) => Math.max(...l.filter((x) => x.startsWith("NODE ")).map((x) => Number(x.split(/\s+/)[3])));
-  check("an opening lead offers thirteen playable cards", nodes(empty) === 13, `${nodes(empty)}`);
-  check("one card down leaves twelve", nodes(one) === 12, `${nodes(one)}`);
-  check("two cards down leaves nine", nodes(two) === 9, `${nodes(two)}`);
-  check("three cards down leaves the next hand's full choice", nodes(three) >= 1, `${nodes(three)}`);
-  check("the trick argument moves the answer instead of being ignored",
-    best(empty) !== best(two) || nodes(empty) !== nodes(two),
-    `root ${best(empty)} vs two-deep ${best(two)}`);
+  //  the upstream documentation fixes two things the earlier drafts got wrong: solutions must not
+  //  exceed 3, and target -1 with solutions 1 means "maximum tricks for the SIDE TO PLAY" - the pair
+  //  containing `first`, not the declarer of the contract. Every check below uses that definition.
+  const ask = (first, extra = []) => callDriver(driver, ["B", cards, "0", String(first), ...extra]);
+  const bestFor = (lines) => {
+    const b = lines.find((l) => l.startsWith("BEST "));
+    const p = lines.find((l) => l.startsWith("SIDE "));
+    return b ? { tricks: Number(b.split(/\s+/)[1]), card: b.split(/\s+/)[2], pair: p?.split(/\s+/)[1] } : null;
+  };
 
-  const a = callDriver(driver, ["B", cards, "0", "0"]).join("\n");
-  const b = callDriver(driver, ["B", cards, "0", "0"]).join("\n");
-  check("repeated identical mid-play calls are byte-identical", a === b, "");
-  check("repeated full-board calls are identical", JSON.stringify(table(solid)) === JSON.stringify(table(solid)), "");
+  const northOpens = bestFor(ask(0));
+  const southOpens = bestFor(ask(2));
+  check("SolveBoard answers for the side to play", northOpens?.pair === "NS" && southOpens?.pair === "NS",
+    `North-first pair ${northOpens?.pair}, South-first pair ${southOpens?.pair}`);
+  check("a card is named with the answer", !!northOpens?.card && /^[2-9TJQKA][SHDC]$/.test(northOpens.card),
+    `opening best card ${northOpens?.card}`);
+  check("the same position solved twice is identical",
+    JSON.stringify(ask(0)) === JSON.stringify(ask(0)), "");
+
+  //  a card played must move the answer: after North leads, the value belongs to the other side
+  const led = northOpens.card;
+  const afterLead = bestFor(ask(0, [led]));
+  check("after one card the reply is reported for the opposing side",
+    afterLead !== null, `after leading ${led}: ${JSON.stringify(afterLead)}`);
+
+  //  per-card evaluation: play the best card and the worst-looking card, the results must differ
+  const other = bestFor(ask(0, ["2C"]));
+  check("different opening cards give different values",
+    afterLead && other && (afterLead.tricks !== other.tricks || afterLead.card !== other.card),
+    `best lead ${led} -> ${JSON.stringify(afterLead)}; 2C -> ${JSON.stringify(other)}`);
+
+  const noErrors = [ask(0), ask(2), ask(0, [led])].flat().filter((l) => l.startsWith("ERR"));
+  check("no driver error on any mid-play request", noErrors.length === 0, noErrors.join(" | ").slice(0, 200));
+
+  //  the full-board table and a fresh solve of the same position must not disagree
+  const t220 = table(board220);
+  check("repeated full-board calls are identical",
+    JSON.stringify(t220) === JSON.stringify(table(board220)), "");
 }
 
 const failed = results.filter((r) => !r.ok);

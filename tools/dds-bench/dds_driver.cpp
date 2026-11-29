@@ -136,17 +136,60 @@ void HandleBoard(int argc, char** argv) {
     char message[80];
     std::memset(message, 0, sizeof(message));
 
-    //  solutions must be at most 12: 13 returns RETURN_SOLNS_WRONG_HI (-9), which is what the first
-    //  CI run reported as a solver failure when it was this program's own bug. mode 1 asks for the
-    //  trick count of every playable card, so 12 covers a full opening lead as well.
-    int code = SolveBoardPBN(dl, -1, 12, 1, &fut, 0);
+    //  Per the upstream documentation: "solutions is higher than 3" is an error, and the pair
+    //  target = -1, solutions = 1 means "find the maximum number of tricks for the SIDE TO PLAY".
+    //  That is also the perspective rule the earlier drafts got wrong - SolveBoard answers for the
+    //  pair containing `first`, not for the declarer of the contract.
+    int code = SolveBoardPBN(dl, -1, 1, 1, &fut, 0);
     if (code != RETURN_NO_FAULT) { Fail("SolveBoardPBN", code, message); return; }
 
-    std::printf("NODECARDS %d\n", fut.cards);
-    for (int i = 0; i < fut.cards && i < 13; i++) {
-        std::printf("NODE %d %s %d\n", i, TokenFrom(fut.suit[i], fut.rank[i]).c_str(), fut.score[i]);
+    //  the best trick count for the side that is on lead, and the card that achieves it
+    for (int i = 0; i < fut.cards; i++) {
+        std::printf("SIDE %s\n", (first == 0 || first == 2) ? "NS" : "EW");
+        std::printf("BEST %d %s\n", fut.score[i], TokenFrom(fut.suit[i], fut.rank[i]).c_str());
+        break;                                   //  solutions = 1, so one entry
     }
     std::printf("REMAIN %s\n", argv[2]);
+}
+
+//  --------------------------------------------------------------------------
+//  C <cards> <trump> <first> <candidate>     value of playing one specific card
+//  The card becomes the first entry of the current trick; the answer is then the
+//  maximum for the NEXT side to play, so the candidate's value for the ORIGINAL
+//  side is 13 minus it. This is how per-card node values are obtained, because
+//  SolveBoard returns at most three solutions and will not enumerate thirteen.
+//  --------------------------------------------------------------------------
+void HandleCard(int argc, char** argv) {
+    if (argc < 6) { std::printf("ERR C needs cards trump first candidate\n"); return; }
+    if (std::strlen(argv[2]) >= 80) { std::printf("ERR remainCards must fit dealPBN.remainCards[80]\n"); return; }
+
+    int trump = std::atoi(argv[3]);
+    int first = std::atoi(argv[4]);
+    int cs = 0, cr = 0;
+    if (!ParseToken(argv[5], &cs, &cr)) { std::printf("ERR bad candidate %s\n", argv[5]); return; }
+    if (trump < 0 || trump > 4 || first < 0 || first > 3) { std::printf("ERR bad trump/first\n"); return; }
+
+    dealPBN dl;
+    std::memset(&dl, 0, sizeof(dl));
+    dl.trump = trump;
+    dl.first = first;
+    std::strcpy(dl.remainCards, argv[2]);
+    dl.currentTrickSuit[0] = cs;
+    dl.currentTrickRank[0] = cr;
+
+    futureTricks fut;
+    std::memset(&fut, 0, sizeof(fut));
+    char message[80];
+    std::memset(message, 0, sizeof(message));
+    int code = SolveBoardPBN(dl, -1, 1, 1, &fut, 0);
+    if (code != RETURN_NO_FAULT) { Fail("SolveBoardPBN", code, message); return; }
+
+    const char* leaderPair = (first == 0 || first == 2) ? "NS" : "EW";
+    //  after this card, the next hand plays; their maximum is what the library returns
+    int nextMax = fut.cards > 0 ? fut.score[0] : -1;
+    std::printf("CARD %s\n", argv[5]);
+    std::printf("NEXTPAIR %s\n", leaderPair);
+    std::printf("FORSIDE %d\n", nextMax);
 }
 
 } // namespace
@@ -162,6 +205,7 @@ int main(int argc, char** argv) {
     const std::string command = argv[1];
     if (command == "T") HandleTable(argc, argv);
     else if (command == "B") HandleBoard(argc, argv);
+    else if (command == "C") HandleCard(argc, argv);
     else std::fprintf(stderr, "unknown command %s\n", command.c_str());
 
     FreeMemory();

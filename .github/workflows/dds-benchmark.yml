@@ -19,6 +19,16 @@ on:
         required: false
         default: "test-fixtures/tournaments/nt-ab-deck.pbn"
         type: string
+      mode:
+        description: "What to run"
+        required: false
+        default: "both"
+        type: choice
+        options:
+          - validate
+          - table
+          - leads
+          - both
 
 #  Nothing here writes to the repository, deploys anything, or reads a secret.
 permissions:
@@ -147,11 +157,23 @@ jobs:
           fi
 
       - name: Benchmark full boards and mid-play nodes
+        if: inputs.mode == 'table' || inputs.mode == 'both' || inputs.mode == 'leads'
         run: |
           node tools/dds-bench/dds-bench.mjs --driver "$DRIVER" \
             --deck "${{ inputs.deck }}" \
             --csv "$RUNNER_TEMP/dd-dds.csv" \
             --perspective "$RUNNER_TEMP/perspective.json"
+
+      - name: Value every legal opening lead (double dummy)
+        if: inputs.mode == 'leads' || inputs.mode == 'both'
+        run: |
+          #  genuine DD lead regret: for each position, the minimum over all legal leads is the best
+          #  the defence can do with perfect follow-up, independent of any engine's continuation play.
+          #  Kept separate from the fixed-engine continuation table on purpose - the two measure
+          #  different things and must not be averaged together.
+          node tools/dds-bench/dds-leads.mjs --driver "$DRIVER" \
+            --deck "${{ inputs.deck }}" \
+            --out "$RUNNER_TEMP/dd-lead-table.csv"
 
       - name: Upload diagnostics
         if: always()
@@ -162,6 +184,6 @@ jobs:
             ${{ runner.temp }}/validation.txt
             ${{ runner.temp }}/validation.log
             ${{ runner.temp }}/perspective.json
-            ${{ runner.temp }}/dd-dds.csv
+            ${{ runner.temp }}/dd-dds.csv`n            ${{ runner.temp }}/dd-lead-table.csv
           if-no-files-found: warn
           retention-days: 30

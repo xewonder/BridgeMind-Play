@@ -59,6 +59,7 @@ console.log(`positions: ${requests.length} lead probes across ${boards.length * 
 const input = requests.join("\n") + "\n" +
   "#DETERMINISM\n" + requests.slice(0, 10).join("\n") + "\n";
 
+const run = spawnSync(driver, ["BATCH"], { input, encoding: "utf8", maxBuffer: 512 * 1024 * 1024 });
 if (run.status !== 0) {
   console.error(`driver batch failed status=${run.status}`);
   console.error(String(run.stderr || "").split("\n").slice(0, 10).join("\n"));

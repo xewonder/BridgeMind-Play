@@ -510,11 +510,32 @@ namespace TestBots.Bridge
         /// rather than placeholder text: if the interpretation layer ever started reading a concealed
         /// hand, a malformed string might be silently ignored and the test would pass for the wrong
         /// reason.  Three genuinely different hands are used so any dependence shows up.
+        ///
+        /// That rationale is only real if the strings ARE parseable, and <see cref="HandC"/> originally
+        /// was not: it was 25 characters long (so <c>new Hand(HandC)</c> threw "Serialized cards must
+        /// contain an even number of characters") and, once padded, its rank-then-suit pairs did not
+        /// tokenise into legal cards either.  Nothing caught it, because these tests never parse the
+        /// hands they substitute: the interpretation layer reads only seat and bid history, which is the
+        /// very property under test.  <see cref="TheConcealedHandFixturesAreRealParseableHands"/> now
+        /// executes the claim instead of documenting it, and the card-play layer
+        /// (<c>TestBiddingInterpretationCardPlay</c>) parses all of them for real.
         /// </summary>
         private const string UnknownHand = "0U0U0U0U0U0U0U0U0U0U0U0U0U";
         private const string HandA = "ASJS2SKHQH3HKDQD4DKCQC5C3C";
         private const string HandB = "2S3S4S2H3H4H2D3D4D2C3C4C5C";
-        private const string HandC = "KSKQSK2HAHQH2DADQD2CAKQ6C";
+        private const string HandC = "KSQSJS2HAHQH2DADQD2CACKCQC";
+
+        [TestMethod]
+        public void TheConcealedHandFixturesAreRealParseableHands()
+        {
+            //  Executed, not asserted in a comment: a malformed fixture would let every test below pass
+            //  for the wrong reason.
+            foreach (var hand in new[] { HandA, HandB, HandC })
+                Assert.AreEqual(13, new Hand(hand).Count,
+                    $"\"{hand}\" must be a parseable 13-card hand");
+            Assert.AreEqual(26, UnknownHand.Length,
+                "CanSeeHand hides a dummy while Hand.Length < 26, so the placeholder must stay 26 characters");
+        }
 
         [TestMethod]
         public void InterpretationCannotDependOnAConcealedHand()

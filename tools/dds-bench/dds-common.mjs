@@ -37,28 +37,40 @@ export function numberToToken(number) {
 }
 
 //  "N:AK3.Q2.5.KQJ43" plus three unprefixed hands -> { North: [...], ... } rank+suit tokens
+//
+//  The FIRST token may carry a seat prefix, and when that prefix is not "N:" the four hands are
+//  listed clockwise FROM that seat - not from North. PBN's own convention, and confirmed here by two
+//  fixtures in TestBots/Bridge/SAYC/1NT Basic.pbn whose auction only makes sense under the rotating
+//  reading: "[Deal "S:A87... K53... QT964... J2..."]" with [Auction "S"] "Pass Pass 1NT ..." puts
+//  the 15-count 1NT opener in North, and "[Deal "W:Q654... AK... J832... T97..."]" with
+//  [Auction "W"] "Pass 1NT Pass 3NT" does the same. Reading those hands as N,E,S,W instead leaves
+//  North empty and gives South two hands, which is what this function used to do.
 export function parseDeal(text, label = "deal") {
   const hands = { North: [], East: [], South: [], West: [] };
   const tokens = text.trim().split(/\s+/);
   if (tokens.length !== 4) throw new Error(`${label}: a deal line has four hands, got ${tokens.length}`);
+  const prefixOf = (t) => (t.length > 1 && t[1] === ":" ? "NESW".indexOf(t[0].toUpperCase()) : -1);
+  const start = prefixOf(tokens[0]) >= 0 ? prefixOf(tokens[0]) : 0;
+  const assigned = new Array(4).fill(null);
   tokens.forEach((token, i) => {
-    let seat = SEAT_NAMES[i];
-    if (token.length > 1 && token[1] === ":") {
-      const letter = "NESW".indexOf(token[0].toUpperCase());
-      if (letter < 0) throw new Error(`${label}: bad seat prefix ${token[0]}`);
-      seat = SEAT_NAMES[letter];
-      token = token.slice(2);
-    }
+    let seat = (start + i) & 3;
+    const p = prefixOf(token);
+    if (p >= 0) { seat = p; token = token.slice(2); }
+    if (assigned[i] !== null) throw new Error(`${label}: hand ${i} was assigned twice`);
+    assigned[i] = seat;
     const groups = token.split(".");
     if (groups.length !== 4) throw new Error(`${label}: a hand is S.H.D.C, got "${token}"`);
     groups.forEach((ranks, s) => {
       if (ranks === "-" || ranks === "") return;
       for (const r of ranks) {
         if (!RANKS.includes(r)) throw new Error(`${label}: bad rank ${r}`);
-        hands[seat].push(`${r}${PBN_GROUPS[s]}`);
+        hands[SEAT_NAMES[seat]].push(`${r}${PBN_GROUPS[s]}`);
       }
     });
   });
+  //  a duplicated seat means two hands were given the same prefix, which silently drops a hand
+  if (new Set(assigned).size !== 4)
+    throw new Error(`${label}: the seat prefixes do not name four distinct hands (${assigned.map((s) => SEAT_NAMES[s]).join(",")})`);
   return hands;
 }
 

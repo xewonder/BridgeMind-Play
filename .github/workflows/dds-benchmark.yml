@@ -29,10 +29,18 @@ on:
           - table
           - leads
           - both
+      #  Defaults to "no". The runner image already ships a 3 GiB swapfile (Swap: total 3145724) while
+      #  free MEMORY was 13.8 GB, so the fallocate/mkswap/swapon path would add a redundant SECOND
+      #  swapfile and need four privileged commands to do it. Both 2026-11-30 dispatches passed the
+      #  memory gate with allow_swap=no and zero privileged commands. No DDS parameter can substitute
+      #  for the probe: SetMaxThreads(n) is literally SetResources(0,n), and memMaxMB is a MINIMUM with
+      #  0.70*probe/1024, so an explicit memory cap can only lower it; single-threading sets thrMax=1
+      #  but noOfThreads = memMaxMB/30 = 0 regardless. The swapfile path is therefore kept opt-in as a
+      #  diagnostic for a future runner that genuinely has no swap - NOT as a default privilege.
       allow_swap:
         description: "May the runner create a local swapfile if DDS would get 0 threads?"
         required: false
-        default: "yes"
+        default: "no"
         type: choice
         options:
           - "yes"

@@ -25,11 +25,20 @@ if (!driver || !existsSync(driver)) { console.error(`--driver must be the built 
 
 const results = [];
 const log = [];
+const skips = [];
 function check(label, ok, detail) {
   results.push({ label, ok: !!ok });
   log.push(`${ok ? "PASS" : "FAIL"}  ${label}${detail ? "  ::  " + detail : ""}`);
   console.log(`  ${ok ? "PASS" : "FAIL"}  ${label}${detail ? "   " + detail : ""}`);
   return !!ok;
+}
+//  A skipped arm is printed and counted separately. It is never a pass, and the coverage line at the
+//  end states how many arms actually ran, so a gate that quietly stopped checking something is
+//  visible in the artifact rather than hiding behind a green total.
+function skipArm(label, reason) {
+  skips.push({ label, reason });
+  log.push(`SKIP  ${label}  ::  ${reason}`);
+  console.log(`  SKIP  ${label}   ${reason}`);
 }
 
 //  N and S given explicitly, E and W filled with everything left over, in deterministic order, so a
@@ -179,9 +188,28 @@ const board220 = fixtureSeats("Board220.cs");
   check("board 220, North leading spades: N/S match the oracle's 13-8",
     northPair?.split(/\s+/)[1] === "NS" && nsFromNorthLead === 5,
     `pair ${northPair}, N/S ${nsFromNorthLead}; Board220Oracle root Best=8 for E/W`);
-  check("board 220, spades: the two columns of the same pair agree",
-    t[0][0] === t[0][2] && t[0][1] === t[0][3],
-    `raw ${t[0].join(",")} - North and South declaring should give the same pair value`);
+  //  REPLACED ARM. This used to assert t[0][0] === t[0][2] && t[0][1] === t[0][3] ("North and South
+  //  declaring should give the same pair value"). That is NOT a theorem: resTable[strain][d] is
+  //  solved with the opening lead from lho[d], so declarer North faces an East lead while declarer
+  //  South faces a West lead. Measured on the real native table from run 46299071478 (672 rows):
+  //  11 of 168 board/strain groups have North != South, so the old arm could redden on a perfectly
+  //  correct solve. The valid relation, taken from src/CalcTables.cpp CalcSingleCommon/CalcDDtable
+  //  (resTable[strain][rho[k]] = 13 - score(first = k), rho[k] = (k + 3) & 3), is the one asserted
+  //  here: the table must agree with a direct SolveBoard made with the lead from lho[d].
+  {
+    const bad = [];
+    for (let d = 0; d < 4; d++) {
+      const leader = (d + 1) & 3;
+      const lines = callDriver(driver, ["B", pbnCards(d220), "0", String(leader)]);
+      const best = lines.find((l) => l.startsWith("BEST "));
+      if (!best) { bad.push(`${SEAT_NAMES[d]}: no answer (${lines.join(" | ").slice(0, 80)})`); continue; }
+      const defence = Number(best.split(/\s+/)[1]);
+      if (t[0][d] !== 13 - defence)
+        bad.push(`${SEAT_NAMES[d]}: table ${t[0][d]} vs 13 - solve(first=${SEAT_NAMES[leader]}) ${defence}`);
+    }
+    check("board 220 spades: every declarer column equals 13 - the solve made with its own opening leader",
+      bad.length === 0, bad.length ? bad.join("; ") : "all four declarers agree with the direct solve");
+  }
 
   //  the per-card enumeration the earlier draft expected does not exist in this API: SolveBoard
   //  returns at most three solutions. The node checks below use the documented single-best form.
@@ -252,11 +280,15 @@ console.log("[reduced-hand and mid-trick positions]");
   check("the same position solved twice is identical",
     JSON.stringify(ask(0)) === JSON.stringify(ask(0)), "");
 
-  //  a card played must move the answer: after North leads, the value belongs to the other side
+  //  a card played must move the answer: after North leads, the side to play is East, so the label
+  //  the driver prints must be E/W. This arm used to assert only that an answer came back, which let
+  //  it pass while the driver still labelled the position with pair(first) - i.e. while every
+  //  mid-trick number in the table carried the wrong side's name.
   const led = northOpens.card;
   const afterLead = bestFor(ask(0, [led]));
   check("after one card the reply is reported for the opposing side",
-    afterLead !== null, `after leading ${led}: ${JSON.stringify(afterLead)}`);
+    afterLead?.pair === "EW",
+    `after leading ${led}: ${JSON.stringify(afterLead)} - North's successor is East, so the answer is E/W's`);
 
   //  the same position with East on lead must be answered for E/W, and the two figures must be
   //  consistent: whoever leads, the maximum for the leading pair plus the maximum for the other pair
@@ -277,9 +309,26 @@ console.log("[reduced-hand and mid-trick positions]");
     JSON.stringify(t220) === JSON.stringify(table(board220)), "");
 }
 
+//  --------------------------------------------------------------------------
+//  Shared position arms. The SAME list runs locally against an independent exact oracle
+//  (node dds-local-bench.mjs), so an arm that passes here has already been shown to be capable of
+//  failing: dds-local-bench.mjs runs every one of them against five deliberately broken backends and
+//  requires each defect to be caught.
+console.log("[shared position arms - controls, rotation, determinism, encoding]");
+{
+  const { nativeBackend } = await import("./dds-backends.mjs");
+  const { runChecks } = await import("./dds-checks.mjs");
+  const deckForChecks = readDeck(path.join(repo, "test-fixtures", "tournaments", "nt-ab-deck.pbn")).slice(0, 2);
+  await runChecks(nativeBackend({ driver }), { check, skip: skipArm, deckBoards: deckForChecks });
+}
+
 const failed = results.filter((r) => !r.ok);
+const summary = `validation: ${results.length - failed.length} passed, ${failed.length} failed, ` +
+  `${skips.length} skipped of ${results.length + skips.length} arms (a skipped arm is not a pass)`;
+log.push("");
+log.push(summary);
 if (outFile) writeFileSync(outFile, log.join("\n") + "\n");
-console.log(`\nvalidation: ${results.length - failed.length} passed, ${failed.length} failed`);
+console.log(`\n${summary}`);
 if (failed.length) {
   console.log("DD output is NOT usable until these are resolved:");
   failed.forEach((f) => console.log(`  - ${f.label}`));

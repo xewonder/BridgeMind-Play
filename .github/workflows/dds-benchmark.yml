@@ -29,6 +29,22 @@ on:
           - table
           - leads
           - both
+      #  Defaults to "no". The runner image already ships a 3 GiB swapfile (Swap: total 3145724) while
+      #  free MEMORY was 13.8 GB, so the fallocate/mkswap/swapon path would add a redundant SECOND
+      #  swapfile and need four privileged commands to do it. Both 2026-11-30 dispatches passed the
+      #  memory gate with allow_swap=no and zero privileged commands. No DDS parameter can substitute
+      #  for the probe: SetMaxThreads(n) is literally SetResources(0,n), and memMaxMB is a MINIMUM with
+      #  0.70*probe/1024, so an explicit memory cap can only lower it; single-threading sets thrMax=1
+      #  but noOfThreads = memMaxMB/30 = 0 regardless. The swapfile path is therefore kept opt-in as a
+      #  diagnostic for a future runner that genuinely has no swap - NOT as a default privilege.
+      allow_swap:
+        description: "May the runner create a local swapfile if DDS would get 0 threads?"
+        required: false
+        default: "no"
+        type: choice
+        options:
+          - "yes"
+          - "no"
 
 #  Nothing here writes to the repository, deploys anything, or reads a secret.
 permissions:
@@ -123,19 +139,109 @@ jobs:
           test -x ./driver
           echo "DRIVER=$PWD/driver" | tee -a "$GITHUB_ENV"
 
+      - name: Assert DDS can allocate at least one solve thread
+        run: |
+          #  THE INTERMITTENT "Memory::GetPtr: 0 vs. 0" - root cause, from the pinned upstream source.
+          #
+          #  src/System.cpp System::GetHardware() on Linux obtains the available memory with
+          #      popen("free -k | tail -n+3 | head -n1 | awk '{print $NF}'")
+          #  src/Init.cpp SetResources() then computes
+          #      memMaxMB = min(1.3 * maxMemoryMB, (int)(0.70 * kilobytesFree / 1024), 64-bit cap)
+          #  and, when thrMax * THREADMEM_SMALL_MAX_MB (30, src/dds.h) exceeds memMaxMB,
+          #      noOfThreads = (int)(memMaxMB / 30)
+          #  so a probe below ~43 MB of free memory yields ZERO threads. RegisterParams(0, ...) then
+          #  returns RETURN_THREAD_INDEX *without* changing System::numThreads, which keeps its
+          #  constructor default of 1 (src/System.cpp System::Reset), and memory.Resize is never
+          #  called. The next SolveBoard passes sysdep.ThreadOK(0) and dies in Memory::GetPtr with
+          #  "Memory::GetPtr: 0 vs. 0" and exit(1) (src/Memory.cpp).
+          #
+          #  SetMaxThreads(1) cannot prevent this: the division by 30 happens after the requested
+          #  thread count is clamped. Neither can SetResources(m, t), because memMaxMB is the MINIMUM
+          #  with 70% of the probed value. doc/dll-description.md says a failed probe "defaults to
+          #  1 thread" - the pinned commit does not implement that, which is the upstream defect.
+          #
+          #  What the probe reads is host state (on images whose third `free -k` line is Swap, it is
+          #  the runner's free swap), which is why run 46299071478 was green and 46307826628 aborted
+          #  on the SAME image version, the SAME runner version and a driver whose threading call did
+          #  not change between them. The fix is to make the host state explicit and assert on it.
+          set -o pipefail
+          echo "--- free -k, in full, because the upstream probe reads its third line ---"
+          free -k
+          echo "--- the exact expression src/System.cpp runs ---"
+          PROBE="$(free -k | tail -n+3 | head -n1 | awk '{print $NF}')"
+          echo "probe value: ${PROBE:-<unparsable>} kB"
+          echo "--- what the driver's own replication of SetResources concludes ---"
+          cd "$RUNNER_TEMP"
+          ./driver PROBE | tee probe.txt
+          threads="$(awk -F= '/^PROBE noOfThreads=/{print $2}' probe.txt)"
+          if [ "${threads:-0}" -ge 1 ]; then
+            echo "DDS will allocate ${threads} solve thread(s); no action needed"
+            exit 0
+          fi
+          echo "::warning::DDS would allocate ${threads:-0} threads and abort in Memory::GetPtr"
+          if [ "${{ inputs.allow_swap }}" != "yes" ]; then
+            echo "::error::inputs.allow_swap is '${{ inputs.allow_swap }}', so this run will not change the runner's swap."
+            echo "::error::Upstream computes noOfThreads = memMaxMB / 30 from the third line of 'free -k',"
+            echo "::error::which read '${PROBE}' kB on this host. Any solve would abort with 'Memory::GetPtr: 0 vs. 0'."
+            echo "::error::Re-dispatch with allow_swap=yes, or re-run and hope for a host whose probe is nonzero."
+            exit 1
+          fi
+          #  Give the probe a nonzero value the only way this workflow can: a real swapfile. This is
+          #  runner-local and ephemeral - GitHub destroys the VM when the job ends, and nothing here
+          #  touches the repository, a deployment or a credential. It is best-effort; the hard gate is
+          #  the re-check below.
+          (sudo fallocate -l 4G /swapfile 2>/dev/null || sudo dd if=/dev/zero of=/swapfile bs=1M count=4096 status=none) \
+            && sudo chmod 600 /swapfile && sudo mkswap /swapfile >/dev/null && sudo swapon /swapfile \
+            && echo "swapfile enabled" || echo "swap setup failed on this runner"
+          free -k
+          ./driver PROBE | tee probe2.txt
+          threads2="$(awk -F= '/^PROBE noOfThreads=/{print $2}' probe2.txt)"
+          if [ "${threads2:-0}" -lt 1 ]; then
+            echo "::error::DDS cannot allocate a single solve thread on this runner. Upstream computes"
+            echo "::error::noOfThreads = memMaxMB / 30 from the third line of 'free -k', which read '${PROBE}' kB here."
+            echo "::error::Any solve would abort with 'Memory::GetPtr: 0 vs. 0'. This is host state, not a code"
+            echo "::error::change: re-run, or pin runs-on to an image that reports nonzero free memory there."
+            exit 1
+          fi
+          echo "recovered: DDS will allocate ${threads2} solve thread(s) after enabling swap"
+
       - name: Probe the driver once before the gate
         run: |
           cd "$RUNNER_TEMP"
-          set +e
           #  a deal where each player holds exactly one complete suit, so the answer is known from the
           #  card placement alone: North-South own spades and diamonds and can cash thirteen tricks.
           #  Printed in full, this also reveals directly which pair each declarer column describes.
+          #  FATAL on purpose: the previous version swallowed the exit status with `set +e` and never
+          #  checked the output, so the run that aborted in Memory::GetPtr walked straight into the
+          #  validation gate and reported a confusing failure two steps later. errexit is switched off
+          #  only around the driver calls so the annotations below are always printed.
           echo "--- legal four-suit deal ---"
-          ./driver T "N:AKQJT98765432... E:.AKQJT98765432.. S:..AKQJT98765432. W:...AKQJT98765432"
-          echo "exit=$?"
+          set +e
+          ./driver T "N:AKQJT98765432... E:.AKQJT98765432.. S:..AKQJT98765432. W:...AKQJT98765432" > probe-solve.txt 2>&1
+          status="$?"
+          set -e
+          cat probe-solve.txt
+          echo "exit=${status}"
+          tables="$(grep -c '^TABLE ' probe-solve.txt || true)"
+          if [ "$status" != "0" ] || [ "$tables" != "5" ]; then
+            echo "::error::the driver probe failed: exit ${status}, ${tables} of 5 TABLE lines"
+            if grep -q 'Memory::GetPtr' probe-solve.txt; then
+              echo "::error::Memory::GetPtr abort - see the 'Assert DDS can allocate' step for the cause"
+            fi
+            exit 1
+          fi
           echo "--- deliberately malformed deal, must report ERR not crash ---"
-          ./driver T "N:AKQ. E:AKQ. S:AKQ. W:AKQ."
-          echo "exit=$?"
+          set +e
+          ./driver T "N:AKQ. E:AKQ. S:AKQ. W:AKQ." > probe-bad.txt 2>&1
+          status2="$?"
+          set -e
+          cat probe-bad.txt
+          echo "exit=${status2}"
+          if ! grep -q '^ERR ' probe-bad.txt; then
+            echo "::error::a malformed deal produced no ERR line (exit ${status2}) - a rejection must be reported, not silent"
+            exit 1
+          fi
+          echo "malformed deal reported: $(head -1 probe-bad.txt)"
 
       - name: Validation gate - nothing may be quoted until this is green
         run: |
@@ -175,6 +281,19 @@ jobs:
             --deck "${{ inputs.deck }}" \
             --out "$RUNNER_TEMP/dd-lead-table.csv"
 
+      - name: Value every legal opening lead in an AUTHORED auction (double dummy)
+        if: inputs.mode == 'leads' || inputs.mode == 'both'
+        run: |
+          #  The benchmark deck carries only [Dealer], never an auction, so a contract chosen from it
+          #  is an assumption. The SAYC / Bridgit teaching fixtures under TestBots/ do carry authored
+          #  [Auction] blocks with complete four-hand deals, so for those boards the contract, the
+          #  declarer and the opening leader all come from the auction. The parser is asserted against
+          #  four fixtures that record their own expected [Play "<leader>"] before a single position is
+          #  used, and every emitted row is labelled "authored" or "synthetic".
+          node tools/dds-bench/dds-auction-leads.mjs --backend native --driver "$DRIVER" \
+            --repo "$GITHUB_WORKSPACE" \
+            --out "$RUNNER_TEMP/dd-auction-lead-regret.csv"
+
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -184,7 +303,12 @@ jobs:
             ${{ runner.temp }}/validation.txt
             ${{ runner.temp }}/validation.log
             ${{ runner.temp }}/perspective.json
+            ${{ runner.temp }}/probe.txt
+            ${{ runner.temp }}/probe2.txt
+            ${{ runner.temp }}/probe-solve.txt
+            ${{ runner.temp }}/probe-bad.txt
             ${{ runner.temp }}/dd-dds.csv
             ${{ runner.temp }}/dd-lead-table.csv
+            ${{ runner.temp }}/dd-auction-lead-regret.csv
           if-no-files-found: warn
           retention-days: 30

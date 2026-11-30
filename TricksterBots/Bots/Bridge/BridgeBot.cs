@@ -848,6 +848,37 @@ namespace Trickster.Bots
             return goodSideSuits.Any();
         }
 
+        //  The side suit dummy can ruff, or Suit.Unknown when there is nothing to ruff.
+        //
+        //  Only the two hands the declaring side is entitled to see are read - our own legal cards
+        //  and partner's hand behind the same CanSeeHand gate the rest of TryTakeEm uses - so no
+        //  defender's card can influence the answer. Dummy must still hold trump, or there is
+        //  nothing to ruff with, and must be VOID in the suit: a singleton is deliberately not
+        //  enough, because the single card may itself be a loser (board 556 has QD singleton
+        //  opposite JD85 with KD still out, and leading diamonds there hands the defence a trick it
+        //  would not otherwise have). A void cannot waste an honour, so every lead of it is a ruff,
+        //  and declarer must still hold at least two cards so that a loser survives to be ruffed
+        //  after the winners are cashed. The longest such suit wins because it holds the most ruffs.
+        private Suit GetDummyRuffSuit(PlayersCollectionBase players, PlayerBase player, PlayerBase partner, IReadOnlyList<Card> legalCards)
+        {
+            if (trump == Suit.Unknown || !IsPartnership || partner == null)
+                return Suit.Unknown;
+            if (!CanSeeHand(players, player, partner))
+                return Suit.Unknown;
+
+            var partnerHand = new Hand(partner.Hand);
+            if (!partnerHand.Any(IsTrump))
+                return Suit.Unknown;
+
+            return SuitRank.stdSuits
+                .Where(s => s != trump)
+                .Select(s => new { suit = s, ownCount = legalCards.Count(c => EffectiveSuit(c) == s) })
+                .Where(x => partnerHand.All(c => EffectiveSuit(c) != x.suit) && x.ownCount >= 2)
+                .OrderByDescending(x => x.ownCount)
+                .Select(x => x.suit)
+                .FirstOrDefault();
+        }
+
         private Card LeadAceOrLowOrFourthBest(List<Card> cards)
         {
             if (cards[0].rank == Rank.Ace)
@@ -1462,8 +1493,14 @@ namespace Trickster.Bots
                     var playedTrump = cardsPlayed.Count(c => EffectiveSuit(c) == trump);
                     if (teamTrump * 2 > 13 - playedTrump)
                     {
-                        //  prefer leading trump
-                        var preferredLegalCards = legalCards.Where(IsTrump).ToList();
+                        //  Prefer leading trump - but not at the cost of dummy's ruffing value. A
+                        //  loser declarer can ruff in a suit dummy is void in is a trick that
+                        //  drawing trumps first destroys permanently, so when dummy can still ruff
+                        //  and declarer has cards left in that suit, lead it instead.
+                        var ruffSuit = GetDummyRuffSuit(players, player, partner, legalCards);
+                        var preferredLegalCards = (ruffSuit == Suit.Unknown
+                            ? legalCards.Where(IsTrump)
+                            : legalCards.Where(c => EffectiveSuit(c) == ruffSuit)).ToList();
                         if (preferredLegalCards.Count > 0)
                             legalCards = preferredLegalCards;
                     }

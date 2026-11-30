@@ -5,10 +5,17 @@
 //  table, and any engine version's chosen lead is then looked up in it locally. Baseline and candidate
 //  are scored against the identical numbers, which is the whole point.
 //
-//  Perspective, established by dds-validate.mjs and re-checked here: SolveBoard answers for the pair of
-//  the hand given as `first`. The opening leader is always declarer's LHO, i.e. the DEFENDING pair, so
-//  the number returned is what the defence can still take, and declarer's tricks are 13 minus it.
-//  "Declarer tricks allowed" is therefore the cost of a lead: lower is better for the defence.
+//  Perspective, quoted from the pinned upstream rather than assumed (see dds-semantics.mjs for the
+//  citations): SolveBoard with target -1 / solutions 1 returns the maximum tricks for THE SIDE TO
+//  PLAY, which is the pair containing (first + cardsOnTrick) & 3. A forced opening lead puts ONE card
+//  on the trick, so the side to play is the leader's successor - and since the leader is declarer's
+//  LHO, that successor IS THE DECLARER. The raw score is therefore DECLARER's tricks, and the
+//  defence's tricks are totalTricks - score. The first version of this table reported the raw score
+//  as the defence's tricks, which inverted every regret in it.
+//
+//  "regret" below is DD MINIMAX regret: best defence value minus this lead's defence value, under
+//  perfect follow-up by both sides. It is NOT a fixed-engine continuation result and NOT a self-play
+//  outcome; those are different measurements and must never be averaged with this one.
 //
 //  usage: node dds-leads.mjs --driver <path> [--deck <pbn>] [--out <csv>] [--recheck <n>]
 
@@ -16,6 +23,7 @@ import { writeFileSync, existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { SEAT_NAMES, CODES, RANKS, PBN_GROUPS, readDeck, pbnCards } from "./dds-common.mjs";
+import { assertPositionLegal, sideOf, totalTricks } from "./dds-semantics.mjs";
 
 const args = process.argv.slice(2);
 const flag = (n, d) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : d; };
@@ -33,14 +41,19 @@ const seatIdx = (name) => SEAT_NAMES.indexOf(name);
 const boards = readDeck(deckPath);
 console.log(`deck: ${boards.length} boards from ${path.basename(deckPath)}`);
 
-const rows = ["board,contract,strain,declarer,leader,lead,defenderTricks,declarerTricks,required"];
+const rows = ["board,contract,strain,declarer,leader,lead,defenderTricks,declarerTricks,required,regret,bestLead,legalLeads,spread,rawScore,rawPair"];
 const requests = [];
 const index = [];
 
 for (const b of boards) {
   for (const [contract, trump] of CONTRACTS) {
     for (let d = 0; d < 4; d++) {
-      const leaderIdx = (d + 3) % 4;                    //  declarer's LHO always opens
+      //  The opening lead comes from declarer's LEFT-hand opponent, i.e. the next seat clockwise:
+      //  (d + 1) % 4. Upstream agrees - src/CalcTables.cpp stores the solve made with `first = k` at
+      //  declarer rho[k] = (k + 3) & 3, so declarer = rho[leader] and leader = lho[declarer].
+      //  The first version of this tool used (d + 3) % 4, which is declarer's RIGHT-hand opponent,
+      //  so every row valued the wrong defender's lead.
+      const leaderIdx = (d + 1) % 4;
       const leader = SEAT_NAMES[leaderIdx];
       const declarer = SEAT_NAMES[d];
       const held = b.hands[leader];
@@ -51,10 +64,13 @@ for (const b of boards) {
         //  dealPBN.remainCards means the cards STILL HELD. The led card has been played, so it must be
         //  removed from the leader's holding and appear only as the first entry of the current trick.
         //  The first lead table left it in and reported a spread of exactly 0.00 tricks across 896
-        //  positions - impossible in bridge, and this tool's bug rather than the library's.
+        //  positions - impossible in bridge, and this tool's bug rather than the library's. Upstream
+        //  answers that encoding with RETURN_PLAYED_CARD (-15) or RETURN_CARD_COUNT (-9), so it is
+        //  asserted here before the request is ever built (regression pin for ef8518b).
         const after = { ...b.hands, [leader]: held.filter((c) => c !== lead) };
+        assertPositionLegal(after, leaderIdx, [lead], `board ${b.number} ${contract} ${declarer} lead ${lead}`);
         requests.push(["C", pbnCards(after), trump, leaderIdx, lead].join("\t"));
-        index.push({ board: b.number, contract, strain: trump === 4 ? "NT" : PBN_GROUPS[trump], declarer, leader, lead });
+        index.push({ board: b.number, contract, strain: trump === 4 ? "NT" : PBN_GROUPS[trump], declarer, leader, leaderIdx, lead });
       }
     }
   }
@@ -88,10 +104,12 @@ for (const l of lines) {
   if (f[0] === "REQ") { cur = { n: Number(f[1]) }; continue; }
   if (!cur) continue;
   if (f[0] === "CARD") { cur.card = f[1]; continue; }
+  if (f[0] === "TOPLAY") { cur.toPlay = Number(f[1]); continue; }
   if (f[0] === "NEXTPAIR") { cur.pair = f[1]; continue; }
+  if (f[0] === "LEADERPAIR") { cur.leaderPair = f[1]; continue; }
   if (f[0] === "FORSIDE") {
     cur.tricks = Number(f[1]);
-    if (cur.card && cur.pair && Number.isInteger(cur.tricks)) answers.push(cur);
+    if (cur.card && cur.pair && cur.leaderPair && Number.isInteger(cur.tricks) && Number.isInteger(cur.toPlay)) answers.push(cur);
     else errors++;
     cur = null;
     continue;
@@ -109,28 +127,59 @@ if (answers.length !== requests.length + REPEATS) {
 }
 const tableAnswers = answers.slice(0, requests.length);
 
+//  One record per lead, with the perspective resolved from the POSITION rather than from the label
+//  the driver printed, so a driver labelling bug cannot silently flip the table.
+const records = [];
 for (let i = 0; i < tableAnswers.length; i++) {
   const meta = index[i];
-  if (tableAnswers[i].card !== meta.lead) {
-    console.error(`::error:: answer ${i} is for card ${tableAnswers[i].card} but the position expected ${meta.lead} - alignment broken, aborting`);
+  const a = tableAnswers[i];
+  if (a.card !== meta.lead) {
+    console.error(`::error:: answer ${i} is for card ${a.card} but the position expected ${meta.lead} - alignment broken, aborting`);
     process.exit(1);
   }
-  //  the leader is declarer's LHO by construction, so the leader's pair IS the defence, and the
-  //  number SolveBoard returned is what the defence can still take from here
-  if (tableAnswers[i].pair !== "NS" && tableAnswers[i].pair !== "EW") {
-    console.error(`::error:: answer ${i} has no pair label: ${tableAnswers[i].pair}`);
+  //  the leader is declarer's LHO, so with one card on the trick the side to play is the DECLARER's
+  //  pair and the leader's pair is the defence - the two must be opposite on every single row
+  const defencePair = sideOf(meta.leaderIdx);
+  const declaringPair = sideOf((meta.leaderIdx + 1) % 4);
+  if (a.pair !== declaringPair || a.leaderPair !== defencePair) {
+    console.error(`::error:: answer ${i} reports pair ${a.pair} (leader ${a.leaderPair}) for a leader in ${defencePair} - perspective changed mid-run`);
     process.exit(1);
   }
-  const leaderIsNS = meta.leader === "North" || meta.leader === "South";
-  const declaredPair = leaderIsNS ? "NS" : "EW";
-  if (tableAnswers[i].pair !== declaredPair) {
-    console.error(`::error:: answer ${i} reports ${tableAnswers[i].pair} for a leader in ${declaredPair} - perspective changed mid-run`);
+  if (a.toPlay !== (meta.leaderIdx + 1) % 4) {
+    console.error(`::error:: answer ${i} says hand ${a.toPlay} is to play, the position implies ${(meta.leaderIdx + 1) % 4}`);
     process.exit(1);
   }
-  const defenderTricks = tableAnswers[i].tricks;
+  //  a full board with one card moved onto the trick: 51 cards remain, ceil(51/4) = 13 tricks
+  const total = 13;
+  const declarerTricks = a.tricks;
+  const defenderTricks = total - declarerTricks;
+  records.push({ meta, declarerTricks, defenderTricks, rawScore: a.tricks, rawPair: a.pair, total });
+}
+
+//  DD minimax regret per position: best defence value minus this lead's defence value
+const byPosition = new Map();
+for (const r of records) {
+  const k = `${r.meta.board}|${r.meta.contract}|${r.meta.declarer}`;
+  if (!byPosition.has(k)) byPosition.set(k, []);
+  byPosition.get(k).push(r);
+}
+for (const group of byPosition.values()) {
+  const best = Math.max(...group.map((r) => r.defenderTricks));
+  for (const r of group) {
+    r.best = best;
+    r.regret = best - r.defenderTricks;
+    r.legal = group.length;
+    r.spread = best - Math.min(...group.map((x) => x.defenderTricks));
+    r.bestLead = group.filter((x) => x.defenderTricks === best).map((x) => x.meta.lead).join("/");
+  }
+}
+
+for (const r of records) {
+  const meta = r.meta;
   const required = 6 + Number(meta.contract[0]);
   rows.push([meta.board, meta.contract, meta.strain, meta.declarer, meta.leader, meta.lead,
-    defenderTricks, 13 - defenderTricks, required].join(","));
+    r.defenderTricks, r.declarerTricks, required, r.regret, r.bestLead, r.legal, r.spread,
+    r.rawScore, r.rawPair].join(","));
 }
 
 writeFileSync(outPath, rows.join("\n") + "\n");
@@ -178,4 +227,22 @@ for (const r of numeric) {
 }
 for (const [k, v] of Object.entries(byContract))
   console.log(`  ${k}: rows ${v.n}, max declarer tricks ${v.best}, mean ${Math.round(v.worstSum / v.n)}`);
+
+//  DD minimax regret, per contract. regret = bestDefence - thisDefence, so 0 means the lead does not
+//  cost a trick under perfect follow-up by both sides. This is NOT an engine measurement: it says
+//  nothing about what any bot would do next, and it must not be averaged with a self-play result.
+const regretBy = {};
+for (const r of numeric) {
+  const c = r[1];
+  regretBy[c] ??= { n: 0, sum: 0, zero: 0, max: 0, positions: new Set() };
+  regretBy[c].n++;
+  regretBy[c].sum += Number(r[9]);
+  regretBy[c].max = Math.max(regretBy[c].max, Number(r[9]));
+  if (Number(r[9]) === 0) regretBy[c].zero++;
+  regretBy[c].positions.add(`${r[0]}|${r[3]}`);
+}
+console.log("DD minimax lead regret (perfect follow-up, both sides):");
+for (const [k, v] of Object.entries(regretBy))
+  console.log(`  ${k}: ${v.n} leads over ${v.positions.size} positions, mean regret ${(v.sum / v.n).toFixed(2)}, ` +
+    `max ${v.max}, ${((100 * v.zero) / v.n).toFixed(1)}% of leads cost nothing`);
 console.log(`wrote ${numeric.length} rows -> ${outPath}`);

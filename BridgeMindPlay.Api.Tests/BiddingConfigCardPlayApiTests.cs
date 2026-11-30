@@ -259,6 +259,49 @@ namespace BridgeMindPlay.Api.Tests
             }
         }
 
+        [TestMethod]
+        public void TheConcealedHandSubstitutionActuallyReachesTheWire()
+        {
+            //  POSITIVE CONTROL for the invariance test above, and the reason that test is not
+            //  vacuous.  "The answer did not move when the concealed hands changed" is only evidence
+            //  if the concealed hands really did change on the wire; a harness that silently dropped
+            //  the overrides would keep that test green while proving nothing.  This asserts the
+            //  substitution is present in the serialised request, seat by seat.
+            const string handA = "ASJS2SKHQH3HKDQD4DKCQC5C3C";
+            const string handB = "2S3S4S2H3H4H2D3D4D2C3C4C5C";
+            const string handC = "KSQSJS2HAHQH2DADQD2CACKCQC";
+
+            var baseline = JsonSerializer.Serialize(
+                LeadRequest(1, PrecisionClubAuction, Declare(1, 'S'), 0, 3, PrecisionWestHand));
+            var perturbed = JsonSerializer.Serialize(
+                LeadRequest(1, PrecisionClubAuction, Declare(1, 'S'), 0, 3, PrecisionWestHand,
+                    partnerHand: handA, dummyHand: handB, fourthHand: handC));
+
+            //  Baseline: the three seats West is not entitled to see all carry the placeholder.
+            Assert.AreEqual(3, Count(baseline, UnknownHand),
+                "the baseline must conceal partner, dummy and the fourth seat");
+
+            //  Perturbed: no placeholder survives, and each substituted hand is on the wire once.
+            Assert.AreEqual(0, Count(perturbed, UnknownHand),
+                "a concealed seat still carrying the placeholder means the substitution was dropped");
+            foreach (var hand in new[] { handA, handB, handC })
+                Assert.AreEqual(1, Count(perturbed, hand), $"{hand} did not reach the request");
+
+            //  And the substitution touched ONLY the concealed seats: the actor's own hand is
+            //  carried the same number of times before and after (once as `player`, once in `players`).
+            Assert.AreEqual(Count(baseline, PrecisionWestHand), Count(perturbed, PrecisionWestHand));
+            Assert.AreEqual(2, Count(perturbed, PrecisionWestHand));
+        }
+
+        private static int Count(string haystack, string needle)
+        {
+            var count = 0;
+            for (var i = haystack.IndexOf(needle, StringComparison.Ordinal); i >= 0;
+                 i = haystack.IndexOf(needle, i + needle.Length, StringComparison.Ordinal))
+                count++;
+            return count;
+        }
+
         //  ── fixture 2: Cappelletti artificial calls are not natural denomination promises ────────
         //
         //  dealer North.  1NT - P - P - 2D - 3NT - P - P - P, so North declares 3NT and East

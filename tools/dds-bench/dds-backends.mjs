@@ -109,14 +109,28 @@ export function nativeBackend({ driver }) {
     table(deal) {
       const raw = parseTable(callDriver(driver, ["T", pbnCards(deal)]));
       const pair = calibrate();
+      //  SCALE. src/CalcTables.cpp:209-210 at the pinned commit is
+      //      tablep->resTable[strain][ rho[first] ] = 13 - solved.solvedBoard[index].score[first];
+      //  That 13 is a LITERAL, not the position's trick count, while score is out of totalTricks. So
+      //  on a reduced position CalcDDtable answers on a 13-trick scale. Measured natively on the
+      //  12-card control (totalTricks 3) in run 46355103057: all 20 cells came back exactly
+      //  13 - 3 = 10 above the hand-verified oracle value (S 10,13,10,13 vs 0,3,0,3; H 12,11,12,10
+      //  vs 2,1,2,0; D 12,11,12,11 vs 2,1,2,1; C 10,13,10,13 vs 0,3,0,3; NT 10,12,10,12 vs
+      //  0,2,0,2). Normalise here, once, at the backend boundary, so the native and the JS oracle
+      //  backends report the same scale and C4/C6/C12 are genuinely comparable. On a full board
+      //  totalTricks is 13 and the offset is 0, so this is a no-op there - which is why C12 and C13
+      //  passed on board 1 and board 2 while C4 and C6 reddened on the 12-card control.
+      const tt = totalTricks(deal);
+      const scaleOffset = 13 - tt;
       const out = {};
       for (const strain of STRAINS) {
         const idx = strain === "NT" ? 4 : PBN_GROUPS.indexOf(strain);
+        const ownScale = raw[idx].map((v) => v - scaleOffset);
         //  raw[strain][d] counts the tricks of the pair column d belongs to; the declarer at index d
         //  is on that pair's side only when columnPair[d] is d's own side
-        out[strain] = raw[idx].map((v, d) => (pair[d] === sideOf(d) ? v : 13 - v));
+        out[strain] = ownScale.map((v, d) => (pair[d] === sideOf(d) ? v : tt - v));
       }
-      return { declarerTricks: out, raw };
+      return { declarerTricks: out, raw, totalTricks: tt, rawScaleOffset: scaleOffset };
     },
 
     solvePosition(deal, strain, first, trickCards = [], label = "position") {

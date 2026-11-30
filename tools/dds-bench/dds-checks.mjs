@@ -98,12 +98,16 @@ export async function runChecks(backend, { check, skip, deckBoards = [] } = {}) 
           JSON.stringify(r.value[strain]) === JSON.stringify(THREE_CARD.expectedTable[strain]),
           `pinned ${THREE_CARD.expectedTable[strain].join(",")}, got ${r.value[strain].join(",")}`);
       }
-      //  C6 table <-> solve consistency. From src/CalcTables.cpp CalcSingleCommon and CalcDDtable,
-      //  resTable[strain][rho[k]] = 13 - score(first = k), i.e. declarer d is solved with the lead
-      //  from (d + 1) & 3 and the reported score belongs to the DEFENCE. This is the valid relation
-      //  between the two entry points; "the two declarers of a pair agree" is NOT valid, because
-      //  they face different opening leaders - measured on the real DDS artifact: 11 of 168
-      //  board/strain groups have North != South.
+      //  C6 table <-> solve consistency. From src/CalcTables.cpp:209-210 at the pinned commit,
+      //      tablep->resTable[strain][ rho[first] ] = 13 - solved.solvedBoard[index].score[first];
+      //  i.e. declarer d is solved with the lead from lho[d] = (d + 1) & 3 and the reported score
+      //  belongs to the DEFENCE. This is the valid relation between the two entry points; "the two
+      //  declarers of a pair agree" is NOT valid, because they face different opening leaders -
+      //  measured on the real DDS artifact: 11 of 168 board/strain groups have North != South.
+      //  The literal 13 is upstream's, not the position's trick count, so backend.table() removes
+      //  the (13 - totalTricks) offset before this arm compares it with totalTricks - score. Run
+      //  46355103057 is the evidence: with no normalisation all 20 cells of this 12-card control
+      //  (totalTricks 3) came back exactly 10 too high, while C12/C13 on full boards passed.
       for (const strain of STRAINS) {
         for (let d = 0; d < 4; d++) {
           const leader = (d + 1) & 3;
@@ -244,14 +248,19 @@ export async function runChecks(backend, { check, skip, deckBoards = [] } = {}) 
     const t = attempt("C12-fullboard", () => backend.table(b.hands).declarerTricks);
     if (t) {
       const bad = [];
+      //  the position's own trick total, not a literal 13: src/CalcTables.cpp:209 hardcodes 13 in
+      //  resTable[strain][rho[first]] = 13 - score(first), and backend.table() removes that offset,
+      //  so the relation that holds at ANY deal size is table = totalTricks - score(lho[declarer]).
+      //  On this full board totalTricks is 13 and the two readings coincide.
+      const tt = totalTricksOf(b.hands);
       for (const strain of STRAINS) {
         //  declarer d and declarer (d+1)&3 face different leaders, so compare a declarer with its
         //  PARTNER only through the solve, not through the raw row
         for (let d = 0; d < 4; d++) {
           const s = attempt(`C12-${strain}-${d}`, () => backend.solvePosition(b.hands, strain, (d + 1) & 3, [], `board ${b.number}`));
           if (!s) continue;
-          if (t.value[strain][d] !== 13 - s.value.score)
-            bad.push(`${strain}/${SEAT_NAMES[d]}: table ${t.value[strain][d]} vs 13 - ${s.value.score}`);
+          if (t.value[strain][d] !== tt - s.value.score)
+            bad.push(`${strain}/${SEAT_NAMES[d]}: table ${t.value[strain][d]} vs ${tt} - ${s.value.score}`);
         }
       }
       ok("C12-table-vs-solve-fullboard", bad.length === 0,

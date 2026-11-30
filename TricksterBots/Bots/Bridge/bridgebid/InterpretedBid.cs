@@ -261,6 +261,15 @@ namespace Trickster.Bots
 
         private bool InterpretConventions()
         {
+            //  Precision is asked FIRST.  When the configured system is Precision Club it owns the
+            //  opening structure and the continuations after the strong artificial 1C, so it must be
+            //  consulted before StrongOpening claims a 2C opening as an artificial 22+ force, and
+            //  before the phase interpreters read a 1C opening as promising three clubs.  It returns
+            //  false for every call when the system is not Precision, and false for the competitive
+            //  positions it deliberately does not own, so the chain below is otherwise unchanged.
+            if (PrecisionSystem.Interpret(this))
+                return true;
+
             if (ArtificialInquiry.Interpret(this))
                 return true;
 

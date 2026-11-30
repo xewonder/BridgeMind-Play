@@ -3,25 +3,46 @@ using Trickster.cloud;
 
 namespace Trickster.Bots
 {
+    /// <summary>
+    /// Interpretation of the Cappelletti defence to an opponent's 1NT opening.
+    ///
+    /// TWO DISTINCT TREATMENTS, never interchangeable.  Standard Cappelletti shows the one-suited
+    /// hand with 2C and both majors with 2D; MODIFIED Cappelletti swaps exactly those two
+    /// denominations so the one-suited hand can be described one step lower and its relay ask is
+    /// cheaper.  Every other call (the penalty double, 2H/2S as a major plus a minor, 2NT as both
+    /// minors) is the same in both.
+    ///
+    /// Reading a Modified auction with the standard mapping is not a small error: it inverts which
+    /// suit partner has promised, so an opening lead would be directed INTO the denomination the
+    /// overcall actually denies.  The variant therefore travels on
+    /// <see cref="BridgeBiddingConfiguration.Cappelletti"/> and every dispatch below keys on the
+    /// ROLE a call plays, not on the denomination it happens to be bid in.
+    ///
+    /// The authoritative treatment is BridgeBidder/Conventions/Cappelletti.cs in BridgeMind-Bidding;
+    /// the ranges here mirror its documented summary.  The standard path is deliberately left
+    /// structurally untouched so that existing assertions over standard Cappelletti keep passing.
+    /// </summary>
     internal class Cappelletti
     {
         public static bool Interpret(InterpretedBid bid)
         {
+            var modified = bid.Options.Configuration.UsesModifiedCappelletti;
+
             if (IsCappelletti(bid))
             {
-                InterpretOvercall(bid);
+                InterpretOvercall(bid, modified);
                 return true;
             }
 
             if (bid.BidPhase == BidPhase.Advance && bid.History[bid.Index - 2].BidConvention == BidConvention.Cappelletti)
             {
-                InterpretAdvance(bid.History[bid.Index - 2], bid);
+                InterpretAdvance(bid.History[bid.Index - 2], bid, modified);
                 return true;
             }
 
             if (bid.Index >= 4 && bid.History[bid.Index - 4].BidConvention == BidConvention.Cappelletti)
             {
-                InterpretRebid(bid.History[bid.Index - 4], bid.History[bid.Index - 2], bid);
+                InterpretRebid(bid.History[bid.Index - 4], bid.History[bid.Index - 2], bid, modified);
                 return true;
             }
 
@@ -279,12 +300,38 @@ namespace Trickster.Bots
             }
         }
 
-        private static void InterpretAdvance(InterpretedBid overcall, InterpretedBid advance)
+        private static void InterpretAdvance(InterpretedBid overcall, InterpretedBid advance, bool modified)
         {
             if (overcall.bid == BridgeBid.Double)
             {
                 AdvanceDouble(advance);
                 return;
+            }
+
+            //  Modified swaps which denomination carries which hand type, so the dispatch is on the
+            //  ROLE the overcall played.  Reusing the standard switch here would send a Modified
+            //  both-majors 2C down the one-suited path and promise partner six clubs.
+            if (modified)
+            {
+                switch (overcall.declareBid.suit)
+                {
+                    case Suit.Clubs:
+                        AdvanceBothMajorsModified(advance);
+                        return;
+
+                    case Suit.Diamonds:
+                        AdvanceOneSuitedModified(advance);
+                        return;
+
+                    case Suit.Hearts:
+                    case Suit.Spades:
+                        AdvanceMajor(overcall, advance);
+                        return;
+
+                    case Suit.Unknown:
+                        Advance2N(advance);
+                        return;
+                }
             }
 
             switch (overcall.declareBid.suit)
@@ -306,6 +353,136 @@ namespace Trickster.Bots
                     Advance2N(advance);
                     break;
             }
+        }
+
+        //  Advances after the MODIFIED one-suited overcall, which is 2D.  The relay ask is 2H - one
+        //  step higher than the standard 2D ask, because the one-suited hand was described a step
+        //  higher.  That is the single structural difference in the continuations.
+        private static void AdvanceOneSuitedModified(InterpretedBid advance)
+        {
+            if (advance.bid == BidBase.Pass)
+            {
+                //  (1N)-2D-(P)-P
+                advance.HandShape[Suit.Diamonds].Min = 6;
+                advance.Description = "Good 6+ Diamonds";
+                advance.Validate = hand => BasicBidding.IsGoodSuit(hand, Suit.Diamonds);
+                return;
+            }
+
+            if (advance.bid == BridgeBid.Redouble)
+            {
+                //  (1N)-2D-(X)-XX
+                advance.BidPointType = BidPointType.Hcp;
+                advance.Points.Min = 7;
+                advance.IsBalanced = true;
+                advance.Description = "support for any suit";
+                return;
+            }
+
+            if (!advance.bidIsDeclare)
+                return;
+
+            if (advance.declareBid.level > 2)
+                return;
+
+            switch (advance.declareBid.suit)
+            {
+                case Suit.Hearts:
+                    //  (1N)-2D-(P)-2H  -  the relay ask, forcing one round.  Promises NOTHING about
+                    //  hearts: it only asks partner to name the long suit.  Reading it as natural
+                    //  hearts is exactly the misreading that would direct an opening lead.
+                    advance.BidConvention = BidConvention.Waiting;
+                    advance.BidMessage = BidMessage.Forcing;
+                    advance.Description = "relay; asks partner to name the long suit";
+                    advance.AlternateMatches = hand => true;
+                    break;
+
+                case Suit.Spades:
+                    //  (1N)-2D-(P)-2S  -  our own five-card suit, non-forcing
+                    advance.IsGood = true;
+                    advance.HandShape[Suit.Spades].Min = 5;
+                    advance.Description = "5+ Spades";
+                    break;
+
+                case Suit.Unknown:
+                    //  (1N)-2D-(P)-2N  -  balanced invite
+                    advance.BidPointType = BidPointType.Hcp;
+                    advance.Points.Min = 11;
+                    advance.IsBalanced = true;
+                    advance.Description = string.Empty;
+                    break;
+            }
+        }
+
+        //  Advances after the MODIFIED both-majors overcall, which is 2C.  Passing it promises six
+        //  CLUBS - the denomination actually bid - which is neither of the two majors the overcall
+        //  describes.  Under the standard treatment the same pass promises six diamonds.
+        private static void AdvanceBothMajorsModified(InterpretedBid advance)
+        {
+            if (advance.bid == BidBase.Pass)
+            {
+                //  (1N)-2C-(P)-P
+                advance.HandShape[Suit.Clubs].Min = 6;
+                advance.Description = "Good 6+ Clubs";
+                advance.Validate = hand => BasicBidding.IsGoodSuit(hand, Suit.Clubs);
+                return;
+            }
+
+            if (!advance.bidIsDeclare)
+                return;
+
+            if (BridgeBot.IsMajor(advance.declareBid.suit))
+            {
+                if (advance.declareBid.level == 2)
+                {
+                    //  (1N)-2C-(P)-2H
+                    //  (1N)-2C-(P)-2S   -  preference with three or more
+                    advance.HandShape[advance.declareBid.suit].Min = 3;
+                    advance.Description = string.Empty;
+                    advance.Validate = hand => PrefersLongerMajor(hand, advance.declareBid.suit);
+                }
+                else if (advance.declareBid.level == 3)
+                {
+                    //  (1N)-2C-(P)-3H
+                    //  (1N)-2C-(P)-3S   -  invitational with four or more
+                    advance.HandShape[advance.declareBid.suit].Min = 4;
+                    advance.Description = "Inviting game";
+                    advance.Validate = hand => PrefersLongerMajor(hand, advance.declareBid.suit);
+                }
+                else if (advance.declareBid.level == 4)
+                {
+                    //  (1N)-2C-(P)-4H
+                    //  (1N)-2C-(P)-4S   -  game with three or more; partner already promised five
+                    advance.HandShape[advance.declareBid.suit].Min = 3;
+                    advance.Description = "Game values";
+                }
+
+                return;
+            }
+
+            if (advance.declareBid.suit == Suit.Unknown && advance.declareBid.level == 2)
+            {
+                //  (1N)-2C-(P)-2N  -  balanced invite asking partner to choose a major.  NOT an ask
+                //  for a minor: the overcall promised both majors, so there is no minor to ask about.
+                advance.BidPointType = BidPointType.Hcp;
+                advance.Points.Min = 11;
+                advance.Points.Max = 12;
+                advance.IsBalanced = true;
+                advance.BidMessage = BidMessage.Forcing;
+                advance.Description = "Balanced invite; partner chooses a major";
+                advance.AlternateMatches = hand => true;
+            }
+
+            //  2D and every minor call above the two level are not part of the documented agreement
+            //  for this variant, so they are deliberately left unset rather than read as natural.
+        }
+
+        private static bool PrefersLongerMajor(Hand hand, Suit major)
+        {
+            //  give preference to our longer major
+            var otherMajor = major == Suit.Hearts ? Suit.Spades : Suit.Hearts;
+            var counts = BasicBidding.CountsBySuit(hand);
+            return counts[major] >= counts[otherMajor];
         }
 
         private static bool InterpretAdvanceRebid(InterpretedBid overcall, InterpretedBid rebid)
@@ -335,7 +512,7 @@ namespace Trickster.Bots
             return true;
         }
 
-        private static void InterpretOvercall(InterpretedBid overcall)
+        private static void InterpretOvercall(InterpretedBid overcall, bool modified)
         {
             if (overcall.bid == BridgeBid.Double)
             {
@@ -355,65 +532,89 @@ namespace Trickster.Bots
                 overcall.BidPointType = BidPointType.Hcp;
                 overcall.Points.Max = 14;
 
-                switch (overcall.declareBid.suit)
+                //  The two ambiguous denominations.  Standard: 2C one-suited, 2D both majors.
+                //  Modified swaps them, so the mapping below is keyed on the ROLE each call plays
+                //  rather than on the suit it was bid in.
+                var oneSuitedSuit = modified ? Suit.Diamonds : Suit.Clubs;
+                var bothMajorsSuit = modified ? Suit.Clubs : Suit.Diamonds;
+
+                if (overcall.declareBid.suit == oneSuitedSuit)
                 {
-                    case Suit.Clubs:
-                        //  (1N)-2C
-                        //  (1N)-P-(P)-2C
-                        overcall.IsGood = true;
-                        overcall.Description = "6+ card suit";
-                        overcall.Validate = hand =>
-                        {
-                            var counts = BasicBidding.CountsBySuit(hand);
-                            return SuitRank.stdSuits.Any(suit => counts[suit] >= 6 && BasicBidding.IsGoodSuit(hand, suit));
-                        };
-                        break;
+                    //  one long suit, any denomination, 6+ cards
+                    //  (1N)-2C            standard
+                    //  (1N)-2D            modified
+                    overcall.IsGood = true;
+                    overcall.Description = "6+ card suit";
+                    overcall.Validate = hand =>
+                    {
+                        var counts = BasicBidding.CountsBySuit(hand);
+                        return SuitRank.stdSuits.Any(suit => counts[suit] >= 6 && BasicBidding.IsGoodSuit(hand, suit));
+                    };
+                }
+                else if (overcall.declareBid.suit == bothMajorsSuit)
+                {
+                    //  both majors, 5-5 or better - promises NO length in the denomination bid
+                    //  (1N)-2D            standard
+                    //  (1N)-2C            modified
+                    overcall.HandShape[Suit.Hearts].Min = 5;
+                    overcall.HandShape[Suit.Spades].Min = 5;
+                    overcall.Description = "5-5 in Hearts and Spades";
+                }
+                else
+                {
+                    switch (overcall.declareBid.suit)
+                    {
+                        case Suit.Hearts:
+                            //  (1N)-2H
+                            //  (1N)-P-(P)-2H
+                            overcall.HandShape[Suit.Hearts].Min = 5;
+                            overcall.Description = "5-5 in Hearts and a minor";
+                            overcall.Validate = hand =>
+                            {
+                                var counts = BasicBidding.CountsBySuit(hand);
+                                return counts[Suit.Clubs] >= 5 || counts[Suit.Diamonds] >= 5;
+                            };
+                            break;
 
-                    case Suit.Diamonds:
-                        //  (1N)-2D
-                        //  (1N)-P-(P)-2D
-                        overcall.HandShape[Suit.Hearts].Min = 5;
-                        overcall.HandShape[Suit.Spades].Min = 5;
-                        overcall.Description = "5-5 in Hearts and Spades";
-                        break;
+                        case Suit.Spades:
+                            //  (1N)-2S
+                            //  (1N)-P-(P)-2S
+                            overcall.HandShape[Suit.Spades].Min = 5;
+                            overcall.Description = "5-5 in Spades and a minor";
+                            overcall.Validate = hand =>
+                            {
+                                var counts = BasicBidding.CountsBySuit(hand);
+                                return counts[Suit.Clubs] >= 5 || counts[Suit.Diamonds] >= 5;
+                            };
+                            break;
 
-                    case Suit.Hearts:
-                        //  (1N)-2H
-                        //  (1N)-P-(P)-2H
-                        overcall.HandShape[Suit.Hearts].Min = 5;
-                        overcall.Description = "5-5 in Hearts and a minor";
-                        overcall.Validate = hand =>
-                        {
-                            var counts = BasicBidding.CountsBySuit(hand);
-                            return counts[Suit.Clubs] >= 5 || counts[Suit.Diamonds] >= 5;
-                        };
-                        break;
-
-                    case Suit.Spades:
-                        //  (1N)-2S
-                        //  (1N)-P-(P)-2S
-                        overcall.HandShape[Suit.Spades].Min = 5;
-                        overcall.Description = "5-5 in Spades and a minor";
-                        overcall.Validate = hand =>
-                        {
-                            var counts = BasicBidding.CountsBySuit(hand);
-                            return counts[Suit.Clubs] >= 5 || counts[Suit.Diamonds] >= 5;
-                        };
-                        break;
-
-                    case Suit.Unknown:
-                        //  (1N)-2N
-                        //  (1N)-P-(P)-2N
-                        overcall.HandShape[Suit.Clubs].Min = 5;
-                        overcall.HandShape[Suit.Diamonds].Min = 5;
-                        overcall.Description = "5-5 in Clubs and Diamonds";
-                        break;
+                        case Suit.Unknown:
+                            //  (1N)-2N
+                            //  (1N)-P-(P)-2N
+                            overcall.HandShape[Suit.Clubs].Min = 5;
+                            overcall.HandShape[Suit.Diamonds].Min = 5;
+                            overcall.Description = "5-5 in Clubs and Diamonds";
+                            break;
+                    }
                 }
             }
         }
 
-        private static void InterpretRebid(InterpretedBid overcall, InterpretedBid advance, InterpretedBid rebid)
+        private static void InterpretRebid(InterpretedBid overcall, InterpretedBid advance, InterpretedBid rebid, bool modified)
         {
+            //  MODIFIED ONLY: the relay ask is 2H, which is ABOVE hearts, so there is no room for the
+            //  overcaller to name a heart suit.  Passing the relay therefore SHOWS six or more hearts.
+            //  This is the defining continuation detail of the modified variant, and it has no
+            //  counterpart in the standard treatment, where the 2D relay leaves every suit biddable.
+            if (modified && advance.BidConvention == BidConvention.Waiting && rebid.bid == BidBase.Pass)
+            {
+                //  (1N)-2D-(P)-2H-(P)-P
+                rebid.HandShape[Suit.Hearts].Min = 6;
+                rebid.Description = "6+ Hearts";
+                rebid.Validate = hand => BasicBidding.IsGoodSuit(hand, Suit.Hearts);
+                return;
+            }
+
             if (!rebid.bidIsDeclare)
                 return;
 

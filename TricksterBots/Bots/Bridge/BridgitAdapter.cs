@@ -9,9 +9,9 @@ namespace TricksterBots.Bots.Bridge
     internal class BridgitAdapter
     {
 
-        public static Dictionary<int, List<BidBase>> DescribeBidHistoryBySeat(SuggestBidState<BridgeOptions> state)
+        public static Dictionary<int, List<BidBase>> DescribeBidHistoryBySeat(SuggestBidState<BridgeOptions> state, BridgeBiddingConfiguration configuration)
         {
-            var (biddingState, playersInBidOrder) = ConvertState(state);
+            var (biddingState, playersInBidOrder) = ConvertState(state, configuration);
             var auction = biddingState.GetAuction();
             var history = new Dictionary<int, List<BidBase>>();
             for (var i = 0; i < auction.Count; i++)
@@ -28,9 +28,9 @@ namespace TricksterBots.Bots.Bridge
             return history;
         }
 
-        public static List<BidBase> DescribeLegalBids(SuggestBidState<BridgeOptions> state)
+        public static List<BidBase> DescribeLegalBids(SuggestBidState<BridgeOptions> state, BridgeBiddingConfiguration configuration)
         {
-            var (biddingState, _) = ConvertState(state);
+            var (biddingState, _) = ConvertState(state, configuration);
             var legalCalls = biddingState.GetCallChoices();
             return state.legalBids.Select(b =>
             {
@@ -51,11 +51,28 @@ namespace TricksterBots.Bots.Bridge
             }).ToList();
         }
 
-        private static (BridgeBidding.BiddingState state, List<PlayerBase> playersInBidOrder) ConvertState(SuggestBidState<BridgeOptions> state)
+        private static (BridgeBidding.BiddingState state, List<PlayerBase> playersInBidOrder) ConvertState(
+            SuggestBidState<BridgeOptions> state,
+            BridgeBiddingConfiguration configuration)
         {
+            //  The resolved configuration is what makes the authoritative bidding implementation
+            //  actually bid the requested system.  Before this, all four fields were left null, which
+            //  BiddingState reads as "library default": LCStandard with ConventionSet.None.  That is
+            //  still exactly what an unconfigured request produces, because
+            //  BridgeBiddingConfiguration.BidSystemIdentifier and .ConventionsSpecification both
+            //  return null for the Unconfigured instance - so the historical path is bit-identical.
+            //
+            //  The identifiers are not re-derived here.  configuration.BidSystemIdentifier returns the
+            //  canonical string owned by BridgeBidding.BiddingIdentifiers, and ConventionSet.Parse has
+            //  already accepted it once during resolution, so BiddingState cannot throw on a token
+            //  this adapter was handed.
             var game = new BridgeBidding.Game
             {
-                Vulnerable = ToBridgitVulnerable(state.vulnerabilityBySeat)
+                Vulnerable = ToBridgitVulnerable(state.vulnerabilityBySeat),
+                BidSystemNS = configuration.BidSystemIdentifier,
+                BidSystemEW = configuration.BidSystemIdentifier,
+                ConventionsNS = configuration.ConventionsSpecification,
+                ConventionsEW = configuration.ConventionsSpecification,
             };
             var nSeats = state.players.Count;
             var playersInBidOrder = state.players.OrderBy(p => (p.Seat - state.dealerSeat + nSeats) % nSeats).ToList();

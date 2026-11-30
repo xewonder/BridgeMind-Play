@@ -19,6 +19,7 @@ public class Program
         var app = builder.Build();
 
         app.MapGet("/health", () => Results.Json(new { status = "ok" }));
+        app.MapGet("/bidding-capabilities", () => Results.Json(BiddingCapabilitiesResponse.Build()));
         app.MapPost("/suggest-card", HandleSuggestCard);
 
         return app;
@@ -76,7 +77,9 @@ public class Program
             Card card;
             try
             {
-                var bot = new BridgeBot(state.options, state.trumpSuit);
+                //  built.Configuration is Unconfigured when the request carried no biddingConfig, so
+                //  this is the same bot it always was for every existing client.
+                var bot = new BridgeBot(state.options, state.trumpSuit, built.Configuration);
                 card = bot.SuggestNextCard(state);
             }
             catch (Exception ex)

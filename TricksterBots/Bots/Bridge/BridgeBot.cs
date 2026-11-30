@@ -44,8 +44,62 @@ namespace Trickster.Bots
             BidConvention.AcceptRelay
         };
 
-        public BridgeBot(BridgeOptions options, Suit trumpSuit) : base(options, trumpSuit)
+        public BridgeBot(BridgeOptions options, Suit trumpSuit)
+            : this(options, trumpSuit, null)
         {
+        }
+
+        /// <summary>
+        /// The configuration-aware constructor.  <paramref name="biddingConfiguration"/> carries the
+        /// axes that <c>Trickster.cloud.BridgeOptions</c> cannot express - which complete system is
+        /// configured, and which Cappelletti variant - because that type comes from the
+        /// TricksterBotClasses NuGet package and cannot grow a field.
+        ///
+        /// Passing null resolves to <see cref="BridgeBiddingConfiguration.Unconfigured"/>, so the
+        /// two-argument overload above, and every existing caller of it, behaves exactly as before.
+        /// </summary>
+        public BridgeBot(BridgeOptions options, Suit trumpSuit, BridgeBiddingConfiguration biddingConfiguration)
+            : base(options, trumpSuit)
+        {
+            this.biddingConfiguration = biddingConfiguration ?? BridgeBiddingConfiguration.Unconfigured;
+        }
+
+        /// <summary>Never null.  Read by every interpretation and adapter call this bot makes.</summary>
+        private readonly BridgeBiddingConfiguration biddingConfiguration;
+
+        /// <summary>
+        /// True when the authoritative BridgeMind-Bidding implementation should be used instead of the
+        /// internal <c>bridgebid\</c> engine.
+        ///
+        /// Precedence, documented rather than inferred: an explicit <c>biddingConfig</c> that NAMES A
+        /// SYSTEM wins over the legacy <c>options.bidding</c> integer, and <c>options.bidding</c> is
+        /// never overloaded with a second meaning - it keeps selecting exactly what it always
+        /// selected.  When no system was configured this reduces to the historical
+        /// <c>options.bidding == TwoOverOne</c> test, so an existing client takes the same branch it
+        /// took before.
+        ///
+        /// A configuration that names only CONVENTIONS deliberately does not switch engines: it
+        /// configures interpretation, and reaches the authoritative engine through
+        /// <c>Game.ConventionsNS/EW</c> only when the legacy selector already routed there.  Switching
+        /// engines on a conventions-only request would silently change which bidding implementation
+        /// answers for a client that asked only about a convention.
+        /// </summary>
+        private bool UsesAuthoritativeBiddingEngine(BridgeBiddingScheme legacyScheme)
+        {
+            if (biddingConfiguration.System != BiddingSystemKind.Unspecified)
+                return biddingConfiguration.UsesAuthoritativeBiddingEngine;
+
+            return legacyScheme == BridgeBiddingScheme.TwoOverOne;
+        }
+
+        private BridgeBotOptions CreateBotOptions()
+        {
+            return new BridgeBotOptions(options, biddingConfiguration);
+        }
+
+        private BridgeBotOptions CreateBotOptions(BridgeOptions stateOptions)
+        {
+            return new BridgeBotOptions(stateOptions, biddingConfiguration);
         }
 
         public static bool IsMajor(Suit s)
@@ -81,17 +135,18 @@ namespace Trickster.Bots
 
         public override Dictionary<int, List<BidBase>> DescribeBidHistoryBySeat(SuggestBidState<BridgeOptions> state)
         {
-            if (state.options.bidding == BridgeBiddingScheme.TwoOverOne)
-                return BridgitAdapter.DescribeBidHistoryBySeat(state);
+            if (UsesAuthoritativeBiddingEngine(state.options.bidding))
+                return BridgitAdapter.DescribeBidHistoryBySeat(state, biddingConfiguration);
             if (state.options.bidding == BridgeBiddingScheme.SAYC)
-                return DescribeSaycBidHistoryBySeat(state);
+                return DescribeSaycBidHistoryBySeat(state, biddingConfiguration);
 
             return base.DescribeBidHistoryBySeat(state);
         }
 
-        private static Dictionary<int, List<BidBase>> DescribeSaycBidHistoryBySeat(SuggestBidState<BridgeOptions> state)
+        private static Dictionary<int, List<BidBase>> DescribeSaycBidHistoryBySeat(
+            SuggestBidState<BridgeOptions> state, BridgeBiddingConfiguration configuration)
         {
-            var botOptions = new BridgeBotOptions(state.options);
+            var botOptions = new BridgeBotOptions(state.options, configuration);
             var history = new Dictionary<int, List<BidBase>>();
             var dealerSeat = state.dealerSeat;
             var bidHistory = new BridgeBidHistory(state.players, dealerSeat);
@@ -120,17 +175,18 @@ namespace Trickster.Bots
 
         public override List<BidBase> DescribeLegalBids(SuggestBidState<BridgeOptions> state)
         {
-            if (state.options.bidding == BridgeBiddingScheme.TwoOverOne)
-                return BridgitAdapter.DescribeLegalBids(state);
+            if (UsesAuthoritativeBiddingEngine(state.options.bidding))
+                return BridgitAdapter.DescribeLegalBids(state, biddingConfiguration);
             if (state.options.bidding == BridgeBiddingScheme.SAYC)
-                return DescribeSaycLegalBids(state);
+                return DescribeSaycLegalBids(state, biddingConfiguration);
 
             return base.DescribeLegalBids(state);
         }
 
-        private static List<BidBase> DescribeSaycLegalBids(SuggestBidState<BridgeOptions> state)
+        private static List<BidBase> DescribeSaycLegalBids(
+            SuggestBidState<BridgeOptions> state, BridgeBiddingConfiguration configuration)
         {
-            var botOptions = new BridgeBotOptions(state.options);
+            var botOptions = new BridgeBotOptions(state.options, configuration);
             var bids = new List<BidBase>();
             var history = new BridgeBidHistory(state.players, state.dealerSeat);
             var interpretedHistory = InterpretedBid.InterpretHistory(history, botOptions);
@@ -167,10 +223,10 @@ namespace Trickster.Bots
 
         public BidBase SuggestBid(BridgeBidHistory history, Hand hand, string vulnerable = "None", int partscore = 0)
         {
-            if (options.bidding == BridgeBiddingScheme.TwoOverOne)
-                return SuggestBridgitBid(history, hand, vulnerable);
+            if (UsesAuthoritativeBiddingEngine(options.bidding))
+                return SuggestBridgitBid(history, hand, vulnerable, biddingConfiguration);
 
-            var botOptions = new BridgeBotOptions(options);
+            var botOptions = CreateBotOptions();
             var interpretedHistory = InterpretedBid.InterpretHistory(history, botOptions);
             var legalBids = AllPossibleBids().Where(history.IsBidLegal).ToList();
 
@@ -216,8 +272,11 @@ namespace Trickster.Bots
             return bid;
         }
 
-        public static BidBase SuggestBridgitBid(BridgeBidHistory history, Hand hand, string vulnerable)
+        public static BidBase SuggestBridgitBid(
+            BridgeBidHistory history, Hand hand, string vulnerable,
+            BridgeBiddingConfiguration configuration = null)
         {
+            var config = configuration ?? BridgeBiddingConfiguration.Unconfigured;
             string ranksInSuit(Hand h, Suit s) => string.Join("",
                 h.Where(c => c.suit == s)
                     .OrderByDescending(c => c.rank)
@@ -238,7 +297,21 @@ namespace Trickster.Bots
             for (var ix = 0; ix < history.Count; ix++)
                 historyStrings.Add(BidString(history[ix]));
 
-            var bid = BridgeBidding.BridgeBidder.SuggestBid(deal, vulnerable, string.Join(" ", historyStrings));
+            //  This is the line that makes the configured system and conventions actually reach the
+            //  authoritative bidding implementation.  It previously passed three arguments and relied
+            //  on the parameter defaults, which hardcoded "TwoOverOneGameForce" with no conventions -
+            //  so Precision and Cappelletti were unreachable from here no matter what was configured.
+            //
+            //  BridgeBidder.SuggestBid REQUIRES a canonical system identifier and throws on null or on
+            //  an unknown token, so an unconfigured request passes the same default the parameter
+            //  carried before this change.  That makes the unconfigured path identical rather than
+            //  merely similar: same three effective arguments, same engine, same answer.
+            var system = config.BidSystemIdentifier ?? BridgeBidding.BiddingIdentifiers.TwoOverOneGameForce;
+            var conventions = config.ConventionsSpecification;
+
+            var bid = BridgeBidding.BridgeBidder.SuggestBid(
+                deal, vulnerable, string.Join(" ", historyStrings),
+                system, system, conventions, conventions);
 
             switch (bid)
             {
@@ -589,7 +662,7 @@ namespace Trickster.Bots
 
         private InterpretedBid.PlayerSummary GetPlayerSummary(SuggestCardState<BridgeOptions> state, int playerSeat)
         {
-            var botOptions = new BridgeBotOptions(options);
+            var botOptions = CreateBotOptions();
             var dealerSeat = FindDealerSeat(state);
             var players = new PlayersCollectionBase(this, state.players);
             var history = new BridgeBidHistory(players, dealerSeat);
@@ -747,7 +820,7 @@ namespace Trickster.Bots
             if (options.variation == BridgeVariation.Mini)
                 return new List<Suit>();
 
-            var botOptions = new BridgeBotOptions(options);
+            var botOptions = CreateBotOptions();
             var dealerSeat = FindDealerSeat(state);
             var players = new PlayersCollectionBase(this, state.players);
             var history = new BridgeBidHistory(players, dealerSeat);

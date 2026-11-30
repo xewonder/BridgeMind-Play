@@ -17,7 +17,10 @@ namespace BridgeMindPlay.Api
         private const int MinBridgeRank = 2;
         private const int MaxBridgeRank = 14;
 
-        public sealed record Result(string? Error, SuggestCardState<BridgeOptions>? State);
+        public sealed record Result(
+            string? Error,
+            SuggestCardState<BridgeOptions>? State,
+            Trickster.Bots.BridgeBiddingConfiguration? Configuration = null);
 
         public static Result Build(SuggestCardRequest request)
         {
@@ -71,6 +74,12 @@ namespace BridgeMindPlay.Api
 
             if (request.Options is null)
                 return new Result("options is required.", null);
+
+            //  Resolved before any state is built so a malformed configuration is a 400 rather than a
+            //  request that silently plays with a different agreement than the one asked for.
+            var configuration = ResolveConfiguration(request.BiddingConfig, out var configError);
+            if (configError is not null)
+                return new Result(configError, null);
 
             if (request.TrumpSuit is < 0 or > MaxBridgeSuit)
                 return new Result($"trumpSuit {request.TrumpSuit} is not a valid Bridge suit (0-4).", null);
@@ -163,7 +172,44 @@ namespace BridgeMindPlay.Api
                 cloudCard = cloudCard,
             };
 
-            return new Result(null, state);
+            return new Result(null, state, configuration);
+        }
+
+        /// <summary>
+        /// Resolves the optional <c>biddingConfig</c> into the immutable configuration the bot and the
+        /// interpretation layer consume.
+        ///
+        /// An absent or null <c>biddingConfig</c> yields
+        /// <see cref="Trickster.Bots.BridgeBiddingConfiguration.Unconfigured"/> - the same instance
+        /// every pre-existing caller already got - so the absent-field behaviour is today's behaviour by
+        /// construction, not by intention.
+        ///
+        /// Validation is delegated to the authoritative library rather than duplicated: the system token
+        /// goes through <c>BiddingIdentifiers.CanonicalSystem</c> and the convention list through
+        /// <c>ConventionSet.Parse</c>, which is the same code <c>POST /suggest-bid</c> runs.  A token
+        /// this endpoint accepts therefore cannot be one the bidding engine refuses, and mutual
+        /// exclusion between the two Cappelletti treatments is enforced here and not only server-side.
+        /// </summary>
+        private static Trickster.Bots.BridgeBiddingConfiguration ResolveConfiguration(
+            BiddingConfigRequest? config, out string? error)
+        {
+            if (config is null)
+            {
+                error = null;
+                return Trickster.Bots.BridgeBiddingConfiguration.Unconfigured;
+            }
+
+            //  An empty list and an absent list mean the same thing: no optional conventions.  Joining
+            //  with "," matches the separator ConventionSet.Parse splits on.
+            var conventions = config.Conventions is null || config.Conventions.Count == 0
+                ? null
+                : string.Join(",", config.Conventions);
+
+            var resolved = Trickster.Bots.BridgeBiddingConfiguration.Resolve(
+                config.System, conventions, config.CappellettiVariant, config.PrecisionVariant, out var resolveError);
+
+            error = resolveError is null ? null : $"biddingConfig: {resolveError}";
+            return resolved ?? Trickster.Bots.BridgeBiddingConfiguration.Unconfigured;
         }
 
         //  known-good bid integers come from existing Trickster/BridgeBid source; no bidding arithmetic is invented here

@@ -32,9 +32,22 @@ namespace BridgeMindPlay.Api
         IReadOnlyList<string> PrecisionVariants,
         IReadOnlyList<RejectedTokenDescriptor> RejectedTokens,
         InterpretationDescriptor Interpretation,
-        IReadOnlyList<string> Limitations)
+        IReadOnlyList<string> Limitations,
+        IReadOnlyList<WireContractDescriptor> WireContracts)
     {
         public const string ProtocolName = "bidding-config v1";
+
+        /// <summary>
+        /// The single opt-in signal a caller sends to ask for an EXTENDED response profile.
+        ///
+        /// It is a REQUEST-BODY field and not a header on purpose.  The production gateway in front of
+        /// both services (BridgeMind-Greta <c>server/tricksterService.js</c>) forwards the browser's
+        /// JSON body verbatim but attaches only <c>Content-Type</c> and <c>Accept</c>, so a body field
+        /// reaches the service through the gateway that is already deployed, while a header would need
+        /// the gateway changed first.  A field an older client does not send is simply absent, which is
+        /// why the default profile below is the one production sees.
+        /// </summary>
+        public const string OptInFieldName = "explain";
 
         public static BiddingCapabilitiesResponse Build()
         {
@@ -107,8 +120,85 @@ namespace BridgeMindPlay.Api
                     "Card-play interpretation does not depend on any concealed hand. It consumes only " +
                     "seat numbers and bid integers, so no inference can be drawn from a card the seat " +
                     "cannot legally see.",
-                });
+                },
+                BuildWireContracts());
         }
+
+        // ── the wire contract, published rather than tribal ─────────────────────────────────
+        //
+        // WHY THIS EXISTS.  Production BridgeMind-Greta refuses a 200 whose top-level key set is not
+        // EXACTLY the documented one, in two independent places: the gateway (`RESPONSE_SHAPES` in
+        // server/tricksterService.js, which replaces an over-wide 200 with 502 trickster_unexpected_shape
+        // for every request) and the browser (`parseTricksterBidResponse` in src/services/tricksterBid.js,
+        // which throws unless the answer has exactly one key, "bid").  So growing a response
+        // unconditionally is not a cosmetic change, it is an outage of system-AI bidding.
+        //
+        // The mechanism is therefore: one frozen DEFAULT profile per operation, and any richer answer
+        // only for a caller that sends `explain: true`.  Publishing the profiles here - including the
+        // one on the sibling bid service, marked servedHere:false so nobody thinks this process answers
+        // POST /suggest-bid - gives the Greta agent and the Bidding agent one machine-readable source
+        // instead of a paragraph in a report, and the gap vocabulary is projected from the same
+        // registry everything else in this response is projected from, so it cannot drift.
+        private static IReadOnlyList<WireContractDescriptor> BuildWireContracts() => new[]
+        {
+            new WireContractDescriptor(
+                Service: "play",
+                Path: "/suggest-card",
+                ServedHere: true,
+                OptInField: OptInFieldName,
+                Profiles: new[]
+                {
+                    //  The only profile this service answers with today.  No opt-in extension exists,
+                    //  so nothing a caller can send makes this response grow a key.
+                    new ResponseProfileDescriptor(
+                        Name: "card.v1",
+                        RequiresOptIn: false,
+                        Fields: new[] { "suit", "rank" },
+                        GapVocabulary: Array.Empty<string>(),
+                        Explain: null),
+                }),
+            new WireContractDescriptor(
+                Service: "bid",
+                Path: "/suggest-bid",
+                ServedHere: false,
+                OptInField: OptInFieldName,
+                Profiles: new[]
+                {
+                    new ResponseProfileDescriptor(
+                        Name: "bid.v1",
+                        RequiresOptIn: false,
+                        Fields: new[] { "bid" },
+                        GapVocabulary: Array.Empty<string>(),
+                        Explain: null),
+                    new ResponseProfileDescriptor(
+                        Name: "bid.v2",
+                        RequiresOptIn: true,
+                        //  Exactly ONE new top-level key, and everything the opt-in adds lives inside
+                        //  it.  That keeps the gateway's allow-list a two-entry decision forever:
+                        //  a later field added inside `explain` does not change the top-level key set.
+                        Fields: new[] { "bid", "explain" },
+                        GapVocabulary: PublishedGapVocabulary(),
+                        Explain: new ExplainShapeDescriptor(
+                            Profile: "explain.v1",
+                            Fields: new[] { "profile", "gap", "supported", "system", "annotations", "languages" },
+                            //  Exactly CallAnnotation.AnnotationType, lower-cased.  A kind outside
+                            //  this set is a contract break, not a value to render.
+                            AnnotationKinds: new[] { "alert", "announce", "convention" })),
+                }),
+        };
+
+        /// <summary>
+        /// Every continuation the registry names as unsupported, in registry order, deduplicated.  This
+        /// is the closed vocabulary an opted-in <c>explain.gap</c> may take; a gap the engine reported
+        /// that is not in this list is the drift the published list exists to prevent, and must be a 500
+        /// rather than a silent drop.
+        /// </summary>
+        private static IReadOnlyList<string> PublishedGapVocabulary() =>
+            BiddingIdentifiers.SelectableSystems
+                .SelectMany(BiddingIdentifiers.UnsupportedContinuationsForSystem)
+                .Where(name => name is not null)
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
 
         private static string Describe(BiddingSupport support) =>
             support == BiddingSupport.Full ? "full" : "partial";
@@ -135,4 +225,56 @@ namespace BridgeMindPlay.Api
         IReadOnlyList<string> SystemsInterpretedForCardPlay,
         IReadOnlyList<string> ConventionsInterpretedForCardPlay,
         string Note);
+
+    /// <summary>
+    /// One HTTP operation whose response shape a caller must be able to predict.
+    /// </summary>
+    /// <param name="Service">"play" (this deployment) or "bid" (the sibling bidding deployment).</param>
+    /// <param name="Path">The operation's path on that service.</param>
+    /// <param name="ServedHere">
+    /// False for the bid service: this process does NOT answer <c>POST /suggest-bid</c>, it only
+    /// publishes the contract so the two deployments and the front end read one source.
+    /// </param>
+    /// <param name="OptInField">The request-body field that selects a non-default profile.</param>
+    /// <param name="Profiles">Every profile the operation answers with, default first.</param>
+    public sealed record WireContractDescriptor(
+        string Service,
+        string Path,
+        bool ServedHere,
+        string OptInField,
+        IReadOnlyList<ResponseProfileDescriptor> Profiles);
+
+    /// <summary>
+    /// One response shape.  <see cref="Fields"/> is the EXACT top-level JSON key set - not a minimum -
+    /// because that is what the production gateway and browser both compare against.
+    /// </summary>
+    /// <param name="Name">Stable profile name.</param>
+    /// <param name="RequiresOptIn">True when the profile is only ever returned to a caller that opted in.</param>
+    /// <param name="Fields">Exact top-level key set of a 200.</param>
+    /// <param name="GapVocabulary">
+    /// The closed set of values an explanation field may take, empty for profiles that carry none.
+    /// Projected from <see cref="BiddingIdentifiers"/>, never hand-written.
+    /// </param>
+    /// <param name="Explain">
+    /// The shape of the single nested <c>explain</c> object, or null for a profile that carries none.
+    /// </param>
+    public sealed record ResponseProfileDescriptor(
+        string Name,
+        bool RequiresOptIn,
+        IReadOnlyList<string> Fields,
+        IReadOnlyList<string> GapVocabulary,
+        ExplainShapeDescriptor? Explain);
+
+    /// <summary>
+    /// The nested object an opted-in answer carries.  Published separately so a caller that has to
+    /// allow-list nested keys - the production browser parser does - reads them from here instead of
+    /// from prose, and so a future field inside it cannot be mistaken for a top-level contract change.
+    /// </summary>
+    /// <param name="Profile">Constant the server echoes, so a caller can detect a shape it does not know.</param>
+    /// <param name="Fields">Exact nested key set. Closed for this profile version.</param>
+    /// <param name="AnnotationKinds">Closed set of values <c>annotations[].kind</c> may take.</param>
+    public sealed record ExplainShapeDescriptor(
+        string Profile,
+        IReadOnlyList<string> Fields,
+        IReadOnlyList<string> AnnotationKinds);
 }

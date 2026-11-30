@@ -269,8 +269,10 @@ void HandleBatch() {
 //      memMaxMB    = min(1.3 * maxMemoryMB, (int)(0.70 * kilobytesFree / 1024), 64-bit cap)
 //      noOfThreads = thrMax                                  if thrMax * 160 <= memMaxMB
 //                  = (int)(memMaxMB / 30)                    if thrMax * 30  >  memMaxMB
-//  (THREADMEM_LARGE_MAX_MB 160, THREADMEM_SMALL_MAX_MB 30 - src/dds.h)
-//  so a probe below 30 MB yields ZERO threads. RegisterParams(0, ...) then returns
+//  (THREADMEM_LARGE_MAX_MB 160, THREADMEM_SMALL_MAX_MB 30 - src/dds.h:24-26)
+//  so ZERO threads whenever memMaxMB < 30, i.e. whenever the probe reads under 43923 kB (~42.9 MB):
+//  30 * 1024 / 0.70 = 43922.3. Note the 30 MB threshold applies to memMaxMB, NOT to the probed
+//  value, which is first scaled by 0.70/1024. RegisterParams(0, ...) then returns
 //  RETURN_THREAD_INDEX without changing System::numThreads, which keeps its default of 1, and
 //  memory.Resize is never called; the first SolveBoard passes sysdep.ThreadOK(0) and dies in
 //  Memory::GetPtr with "Memory::GetPtr: 0 vs. 0" and exit(1). doc/dll-description.md says a failed

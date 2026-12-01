@@ -56,30 +56,258 @@ namespace Trickster.Bots
                 && Uncontested(bid, bid.Index - 6))
                 return InterpretAdvanceRebid(bid.History[bid.Index - 6], bid);
 
+            //  ── THE FUNDAMENTAL CONTESTED POSITIONS (added with the Bidding pin at 9aaa17d) ──────
+            //
+            //  OLD (at 5421cbc): these seats were published GAPS, so Play deliberately claimed
+            //  nothing and the arm `AnAdvanceAfterARedoubleOfOurPenaltyDoubleIsNotReadAsAWeakRunOut`
+            //  asserted the silence.  NEW (owner order 2026-12-01, implemented in the engine at
+            //  9aaa17d): they are fundamentals the pair is taken to have agreed, and the engine
+            //  PUBLISHES a promise at each of them, so Play must publish the same one - otherwise
+            //  the tutor tells the leader "partner promised 5+ clubs" while the lead engine leads
+            //  away from them.  The two branches below mirror `AdvanceOverTheirRedouble` and
+            //  `InterferenceLadder` (BridgeBidder/Conventions/Cappelletti.cs); every number quoted
+            //  here is the engine's own range, not a paraphrase.
+            //
+            //  (a) 1NT-(X)-(XX)-<our call>: the artificial rungs are OFF and the defensive
+            //  run-or-leave-it agreement governs.  Detected on the redouble itself, which is the
+            //  only thing that makes this position different from the uncontested run-out the
+            //  `AdvanceDouble` rung table already covers.
+            if (bid.Index >= 3
+                && bid.History[bid.Index - 1].bid == BridgeBid.Redouble
+                && bid.History[bid.Index - 2].BidConvention == BidConvention.Cappelletti
+                && bid.History[bid.Index - 2].bid == BridgeBid.Double)
+            {
+                InterpretOverTheirRedouble(bid);
+                return true;
+            }
+
+            //  (b) their interference over one of our convention calls, in either direction (the
+            //  advancer answering it, or the overcaller's rebid with their interference in the
+            //  chain).  Reached only when the seat's own convention call is in the history and the
+            //  call immediately before this seat was theirs, i.e. exactly the engine's `Uncontested`
+            //  being false at a seat this family reaches.
+            if (bid.Index >= 2 && bid.History[bid.Index - 1].bid != BidBase.Pass)
+            {
+                var overcall = ConventionCallOf(bid);
+                if (overcall != null && InterpretInterferenceLadder(overcall, bid, modified))
+                    return true;
+            }
+
             return false;
         }
 
         /// <summary>
-        /// True when the opponents said nothing but Pass between our Cappelletti overcall (at
-        /// <paramref name="overcallIndex"/>) and the call now being interpreted.
+        /// The Cappelletti call this seat is answering or rebidding, i.e. the most recent call by
+        /// this seat's side that the interpreter tagged as the family's, at the offset the engine
+        /// probes (<c>index-2</c> for the advancer, <c>index-4</c> for the overcaller's rebid).
+        /// Null when this seat's agreement is not the family's, so the caller falls through to the
+        /// generic ladder exactly as it did before this branch existed.
+        /// </summary>
+        private static InterpretedBid ConventionCallOf(InterpretedBid bid)
+        {
+            foreach (var offset in new[] { 2, 4 })
+            {
+                if (bid.Index - offset < 0) continue;
+                var prior = bid.History[bid.Index - offset];
+                if (prior.BidConvention == BidConvention.Cappelletti) return prior;
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// <c>1NT-(X)-(XX)-P / -2C / -2NT / -X</c>.  Mirrors <c>AdvanceOverTheirRedouble</c>: pass is
+        /// to play (they chose to redouble, and so may we), a new suit at the 2-level is the natural
+        /// weak run-out promising five, 2NT is both minors, and a double is values for penalty.
+        /// No artificial meaning is forced here, and the rungs that would answer an ask are exactly
+        /// what their redouble removed, so no ask is registered.
+        /// </summary>
+        private static void InterpretOverTheirRedouble(InterpretedBid bid)
+        {
+            if (bid.bid == BidBase.Pass)
+            {
+                //  1NT-(X)-(XX)-P
+                bid.BidPointType = BidPointType.Hcp;
+                bid.Points.Min = 5;
+                bid.Description = "To play; 5+ points";
+                return;
+            }
+
+            if (bid.bid == BridgeBid.Double)
+            {
+                //  1NT-(X)-(XX)-X - values, we still want to defend
+                bid.BidPointType = BidPointType.Hcp;
+                bid.Points.Min = 15;
+                bid.Description = "Values for penalty";
+                return;
+            }
+
+            if (!bid.bidIsDeclare)
+                return;
+
+            if (bid.declareBid.level > 2)
+                return;
+
+            if (bid.declareBid.suit == Suit.Unknown)
+            {
+                //  1NT-(X)-(XX)-2NT - both minors, run-out
+                bid.BidPointType = BidPointType.Hcp;
+                bid.Points.Max = 4;
+                bid.IsBalanced = false;
+                bid.HandShape[Suit.Clubs].Min = 4;
+                bid.HandShape[Suit.Diamonds].Min = 4;
+                bid.Description = "Both minors, run-out";
+                return;
+            }
+
+            //  1NT-(X)-(XX)-2C/2D/2H/2S - the natural run-out, five cards and weak.
+            bid.BidPointType = BidPointType.Hcp;
+            bid.Points.Max = 9;
+            bid.HandShape[bid.declareBid.suit].Min = 5;
+            bid.Description = $"Weak hand; 5+ {bid.declareBid.suit}";
+        }
+
+        /// <summary>
+        /// The fundamental interference ladder, in both directions.  Mirrors
+        /// <c>InterferenceLadder</c>: their call does not delete the agreement, so a new suit stays
+        /// natural and non-forcing, 2NT becomes the natural competitive invitation instead of the
+        /// artificial ask, a double of their suit is TAKEOUT of the unbid suits (shortness in theirs)
+        /// and never a values double, and redouble over their double is the 10+ announcement.  The
+        /// pass deliberately publishes nothing: the engine's own rung is "no fit and nothing to
+        /// describe now", which is the absence of a promise, not the uncontested one.
+        /// </summary>
+        private static bool InterpretInterferenceLadder(InterpretedBid overcall, InterpretedBid bid, bool modified)
+        {
+            //  Which denomination they named, if any.  A double names none, which is what lets the
+            //  uncontested ask keep its meaning (engine: UncontestedAsk when TheirSuit is null).
+            var theirSuit = bid.History[bid.Index - 1].bidIsDeclare
+                ? bid.History[bid.Index - 1].declareBid.suit
+                : (Suit?)null;
+            var doubled = bid.History[bid.Index - 1].bid == BridgeBid.Double;
+
+            //  The ladder's pass is "no fit and nothing to describe now" - the ABSENCE of a promise -
+            //  so this interpreter publishes nothing for it and leaves the call to the generic path,
+            //  which is what the engine's own annotation agrees with.
+            if (bid.bid == BidBase.Pass)
+                return false;
+
+            //  The ladder answers interference over one of the ARTIFICIAL rungs.  When the family call
+            //  in this auction was our penalty DOUBLE there is no ladder to apply - the engine says so
+            //  by not offering one - and `declareBid` is null on such a call, so claiming here would
+            //  both invent a meaning and crash.  Fall through to the generic reading instead.
+            if (!overcall.bidIsDeclare)
+                return false;
+
+            if (bid.bid == BridgeBid.Redouble && doubled)
+            {
+                //  1NT-2C-(X)-XX - the values announcement.
+                bid.BidPointType = BidPointType.Hcp;
+                bid.Points.Min = 10;
+                bid.Description = "10+ values";
+                return true;
+            }
+
+            //  Their call was a DOUBLE of our convention call and ours is a described bid: the
+            //  agreement STAYS ON, so the rung means what it means uncontested (engine: "pass keeps
+            //  its uncontested meaning, the named suits keep theirs, and redouble is the 10+
+            //  announcement").  Delegating to the uncontested table is the literal mirror of that
+            //  sentence, and it is also what keeps the modified relay tagged as a relay so the
+            //  pass-out chain after it still resolves.  Pass is handled above, and stays silent: the
+            //  ladder's own pass rung is "no fit and nothing to describe now".
+            if (doubled && bid.bidIsDeclare && overcall.bidIsDeclare)
+            {
+                InterpretAdvance(overcall, bid, modified);
+                return true;
+            }
+
+            if (bid.bid == BridgeBid.Double)
+            {
+                //  A double of their SUIT is takeout, not penalty.  Play's generic reading of any
+                //  advance double is penalty, which is the opposite promise, so this branch has to
+                //  claim it: the engine publishes shortness in theirs and length in the rest.
+                if (!theirSuit.HasValue) return false;
+                bid.BidConvention = BidConvention.TakeoutDouble;
+                bid.BidPointType = BidPointType.Hcp;
+                bid.Points.Min = 7;
+                bid.Points.Max = 17;
+                bid.HandShape[theirSuit.Value].Max = 2;
+                foreach (Suit s in new[] { Suit.Clubs, Suit.Diamonds, Suit.Hearts, Suit.Spades })
+                {
+                    if (s == theirSuit.Value || s == overcall.declareBid.suit) continue;
+                    bid.HandShape[s].Min = 3;
+                }
+                bid.Description = "Takeout of the unbid suits";
+                return true;
+            }
+
+            if (!bid.bidIsDeclare)
+                return false;
+
+            if (bid.declareBid.level > 3)
+                return false;
+
+            if (bid.declareBid.suit == Suit.Unknown)
+            {
+                if (bid.declareBid.level == 2)
+                {
+                    //  1NT-2C-(2H)-2NT - natural and competitive, not the artificial ask.
+                    bid.BidPointType = BidPointType.Hcp;
+                    bid.Points.Min = 11;
+                    bid.Points.Max = 12;
+                    bid.IsBalanced = true;
+                    bid.Description = "Natural invite (11-12)";
+                    return true;
+                }
+                return false;
+            }
+
+            if (theirSuit.HasValue && bid.declareBid.suit == theirSuit.Value)
+            {
+                //  The cue-bid of their suit is the relay the uncontested rung already defines, now
+                //  made in their denomination.  It is forcing one round and promises no suit of its
+                //  own, so nothing is published for it - claiming a length here would be invented.
+                bid.BidMessage = BidMessage.Forcing;
+                bid.Description = "Cue-bid: the Cappelletti ask in their suit";
+                return true;
+            }
+
+            //  A new suit is natural, 5+ (6+ for a one-suited overcaller answering partner), and
+            //  non-forcing.  This is the overcaller's own denomination promise, so the lead must be
+            //  allowed to find it.
+            var oneSuitedOvercall = (modified
+                    ? overcall.declareBid.suit == Suit.Diamonds
+                    : overcall.declareBid.suit == Suit.Clubs)
+                && overcall.declareBid.level == 2;
+            var minLength = bid.Index % 4 == overcall.Index % 4 && oneSuitedOvercall ? 6 : 5;
+            bid.IsGood = true;
+            bid.HandShape[bid.declareBid.suit].Min = minLength;
+            if (bid.Index % 4 != overcall.Index % 4)
+            {
+                //  the advancer's competitive suit, capped at ten (engine NonForcingSuitRange)
+                bid.BidPointType = BidPointType.Hcp;
+                bid.Points.Max = 10;
+            }
+            bid.Description = $"{minLength}+ {bid.declareBid.suit}";
+            return true;
+        }
+
+        /// <summary>
+        /// True when THIS seat was reached without interference, i.e. the call immediately before it
+        /// was a Pass.
         ///
-        /// This is the play-side mirror of the authoritative engine's own <c>Uncontested</c> test,
-        /// which offers the descriptive advances ONLY when the intervening call was a Pass and
-        /// otherwise hands the position to the generic competitive ladder.  A double or a redouble of
-        /// our overcall, or any real bid over it, therefore stops Play claiming an advance meaning -
-        /// and the fall-through is the same one the engine takes, not a switch to "natural bidding
-        /// while Cappelletti is configured".  Reading a contested advance with the uncontested table
-        /// would publish a promise the partnership never made.
-        ///
-        /// Opponent calls sit at odd offsets from our overcall: overcall+1, overcall+3, ...
+        /// UPDATED with the Bidding pin at 9aaa17d, disclosed old-&gt;new.  OLD: a chain-wide test -
+        /// every opponent call between our convention call and this seat had to be a Pass.  NEW: the
+        /// per-seat rule the authoritative engine actually uses
+        /// (<c>Cappelletti.Uncontested(PositionState)</c> reads
+        /// <c>ps.RightHandOpponent.LastCall</c>), because the two differ on a real auction: in
+        /// <c>1NT-2D-(X)-2H-(P)-P</c> the modified relay-pass meaning is LIVE for the engine (their
+        /// double was three calls ago and partner's relay arrived over a pass), while the chain-wide
+        /// test killed the whole chain and Play published nothing.  The engine's own words: over
+        /// their double the convention STAYS ON, and each seat is decided by what preceded it.
         /// </summary>
         private static bool Uncontested(InterpretedBid bid, int overcallIndex)
         {
-            for (var i = overcallIndex + 1; i < bid.Index; i += 2)
-                if (bid.History[i].bid != BidBase.Pass)
-                    return false;
-
-            return true;
+            return bid.History[bid.Index - 1].bid == BidBase.Pass;
         }
 
         private static void Advance2C(InterpretedBid advance)

@@ -487,16 +487,26 @@ namespace BridgeMindPlay.Api.Tests
             { Declare(1, 'N'), Double, Redouble, Declare(2, 'C'), Declare(3, 'N'), Pass, Pass, Pass };
 
         [TestMethod]
-        public async Task ARunOutOverARedoubledOneNotrumpOverHttpIsNotTheWeakClubRunOut()
+        public async Task AWeakRunOutOverTheirRedoubledOneNotrumpOverHttpIsTheAgreedClubSuit()
         {
+            //  RE-AIMED for the Bidding pin at 9aaa17d, disclosed old->new.  OLD: this was the HTTP twin
+            //  of the 'doubled or redoubled 1NT' published GAP, so the service was expected to know
+            //  nothing about West's 2C and to lead from its own length.  NEW: the engine MODELS
+            //  AdvancerOverTheirRedouble and publishes Shape(clubs, 5-13) with 0-9 points for the
+            //  run-out, so the service must lead partner's clubs - and must still not do so when the
+            //  family is not configured at all, which is the second half of this arm.
             var contested = await Suggest(WithConfig(
                 LeadRequest(0, RedoubledAuction, Declare(3, 'N'), 0, 1, ScopeHand), Capp("Cappelletti")));
 
-            Assert.AreNotEqual(1, contested.suit,
-                $"2C over a redouble of their 1NT is outside the published agreement, so it must not be " +
-                $"read as the weak club run-out; got {Name(contested.suit)}");
-            Assert.AreEqual(2, contested.suit,
-                $"with no partner suit claimed the engine leads from East's own longest suit; got {Name(contested.suit)}");
+            Assert.AreEqual(1, contested.suit,
+                $"the run-out over their redouble is the agreement's natural 5+ clubs; got {Name(contested.suit)}");
+
+            var natural = await Suggest(WithConfig(
+                LeadRequest(0, RedoubledAuction, Declare(3, 'N'), 0, 1, ScopeHand), null));
+
+            Assert.AreEqual(2, natural.suit,
+                $"with no family configured nothing promises clubs, so the lead is East's own diamonds; " +
+                $"got {Name(natural.suit)}");
         }
 
         //  D & E. MODIFIED dispatches on ROLE, not on the denomination bid.

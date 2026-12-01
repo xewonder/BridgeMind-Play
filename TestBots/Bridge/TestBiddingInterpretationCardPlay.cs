@@ -418,16 +418,55 @@ namespace TestBots.Bridge
         }
 
         /// <summary>
-        /// Fails with an actionable message when the authoritative engine no longer publishes the gap
-        /// this arm's expectation depends on.
+        /// Fails with an actionable message when the authoritative engine does not publish the position
+        /// this arm's expectation rests on as MODELLED.
+        ///
+        /// UPDATED for the Bidding pin at 9aaa17d, disclosed old->new.  OLD: these arms rested on a
+        /// published GAP ("the agreement stops here, so Play claims nothing"), and this helper refused
+        /// to run when the gap disappeared.  NEW: passed hand, ordinary interference and the applicable
+        /// doubled/redoubled 1NT are fundamentals the pair is taken to have agreed, so the honest
+        /// precondition is the engine's own `registry.fundamentals.modelled` list - read from the
+        /// generated export, never restated here.  An arm whose position is not modelled is not
+        /// evidence about the agreement, so it still fails; and if the engine ever retracts a position
+        /// the arm reddens instead of passing stale.
         /// </summary>
-        private static void RequirePublishedGap(string convention, string fragment, string arm)
+        private static void RequireModelledPosition(string variant, string position, string arm)
+        {
+            var path = System.IO.Path.GetFullPath(System.IO.Path.Combine(
+                AppContext.BaseDirectory, "..", "..", "..", "..",
+                "Bridgit", "BridgeMindBidding.Api", "cappelletti-definitions.json"));
+            Assert.IsTrue(System.IO.File.Exists(path), $"the engine definitions export must exist at {path}");
+            using var doc = System.Text.Json.JsonDocument.Parse(System.IO.File.ReadAllText(path));
+            foreach (var v in doc.RootElement.GetProperty("variants").EnumerateArray())
+            {
+                if (v.GetProperty("id").GetString() != variant) continue;
+                var modelled = v.GetProperty("registry").GetProperty("fundamentals")
+                    .GetProperty("modelled").EnumerateArray()
+                    .Select(e => e.GetString()).ToList();
+                Assert.IsTrue(modelled.Contains(position),
+                    $"{arm}: BridgeMind-Bidding does not model '{position}' (modelled at {variant}: " +
+                    $"{string.Join(", ", modelled)}). This arm asserts what that position resolves to, so " +
+                    "its expectation must be re-read against the engine rather than left to pass stale.");
+                Assert.IsTrue(v.GetProperty("registry").GetProperty("fundamentals")
+                        .GetProperty("complete").GetBoolean(),
+                    $"{arm}: {variant} reports fundamentals incomplete, so no position here is settled");
+                return;
+            }
+
+            Assert.Fail($"{arm}: the export publishes no variant named {variant}");
+        }
+
+        /// <summary>
+        /// The retired guard, kept so a coordinator can see what these arms used to require.  It now
+        /// asserts the OPPOSITE precondition: the gap must be GONE.  A test that quietly kept passing
+        /// while the engine still published the gap would be asserting a hole, not an agreement.
+        /// </summary>
+        private static void RequireGapRetired(string convention, string fragment, string arm)
         {
             var gaps = BridgeBidding.BiddingIdentifiers.UnsupportedContinuationsForConvention(convention);
-            Assert.IsTrue(gaps.Any(g => g.Contains(fragment)),
-                $"{arm}: BridgeMind-Bidding no longer publishes the gap '{fragment}' for {convention}. " +
-                "This arm asserts the conservative fall-through that gap requires, so its expectation " +
-                "must now be re-read against the completed agreement rather than left to pass stale.");
+            Assert.IsFalse(gaps.Any(g => g.Contains(fragment)),
+                $"{arm}: BridgeMind-Bidding still publishes the gap '{fragment}' for {convention}, so the " +
+                "position is unimplemented after all and this arm's modelled expectation is wrong.");
         }
 
         //  A. PASSED HAND ─────────────────────────────────────────────────────────────────────────
@@ -447,16 +486,45 @@ namespace TestBots.Bridge
         public void APassedHandTwoClubsStaysOnTheNaturalLadderAndLeadsPartnersClubSuit()
         {
             var config = Config(null, "Cappelletti");
-            RequirePublishedGap(GapCappelletti, "passed hand", nameof(APassedHandTwoClubsStaysOnTheNaturalLadderAndLeadsPartnersClubSuit));
+            RequireGapRetired(GapCappelletti, "passed hand", nameof(APassedHandTwoClubsStaysOnTheNaturalLadderAndLeadsPartnersClubSuit));
+            RequireModelledPosition("Cappelletti", "PassedHandAgreementOffNaturalLadder",
+                nameof(APassedHandTwoClubsStaysOnTheNaturalLadderAndLeadsPartnersClubSuit));
 
             Assert.AreEqual(CappellettiScopeAnswer.DoesNotApply,
                 ScopeOf(new[] { Pass, NT(1), Pass, Pass }, config),
-                "the seat about to bid 2C has already passed, so the authoritative trigger is not live for it");
+                "the agreement is OFF by default, so the authoritative trigger is not live for the seat " +
+                "that already passed - and the natural overcall ladder is the MODELLED answer, not a gap");
 
             var card = OpeningLead(3, PassedHandAuction, NT(3), 0, 1, ScopeHand, config);
 
             Assert.AreEqual(Suit.Clubs, card.suit,
-                $"a passed-hand 2C is a natural club overcall, so clubs are partner's suit; got {card.StdNotation}");
+                $"a passed-hand 2C with the agreement off is a natural club overcall, so clubs are " +
+                $"partner's suit; got {card.StdNotation}");
+        }
+
+        [TestMethod]
+        public void APassedHandThatAgreedCappellettiAfterPassLeadsAwayFromItsClubsInstead()
+        {
+            //  THE MINIMAL PAIR FOR THE NEW POSITION: same dealer, same six calls up to the 2C, same
+            //  hand, same contract, same leader - the ONLY difference is the extra token on the wire.
+            //  With it, the engine's modelled position is PassedHandOverTheirOneNotrump and the 2C is
+            //  the artificial one-suited rung, so reading it as clubs would lead partner INTO the
+            //  denomination the call denies.
+            var agreed = Config(null, "Cappelletti,CappellettiAfterPass");
+            RequireModelledPosition("Cappelletti", "PassedHandOverTheirOneNotrump",
+                nameof(APassedHandThatAgreedCappellettiAfterPassLeadsAwayFromItsClubsInstead));
+
+            Assert.AreEqual(CappellettiScopeAnswer.Applies,
+                ScopeOf(new[] { Pass, NT(1), Pass, Pass }, agreed),
+                "with the agreement on, the same seat is inside the trigger scope");
+
+            var off = OpeningLead(3, PassedHandAuction, NT(3), 0, 1, ScopeHand, Config(null, "Cappelletti"));
+            var on = OpeningLead(3, PassedHandAuction, NT(3), 0, 1, ScopeHand, agreed);
+
+            Assert.AreEqual(Suit.Clubs, off.suit, "control: agreement off leads partner's clubs");
+            Assert.AreNotEqual(Suit.Clubs, on.suit,
+                $"agreement on must move the lead away from clubs; got {on.StdNotation} " +
+                $"(off gave {off.StdNotation})");
         }
 
         [TestMethod]
@@ -484,9 +552,11 @@ namespace TestBots.Bridge
         //  B. INTERFERENCE OVER OUR CAPPELLETTI BID ───────────────────────────────────────────────
         //
         //  dealer North.  1NT - 2C - X - P - 3NT - P - P - P.  West's pass comes over a double of our
-        //  2C.  Uncontested, that pass shows six cards in the denomination partner bid; over the
-        //  double the engine hands the position to the generic competitive ladder, so Play must not
-        //  publish the six-club promise either.
+        //  2C.  Uncontested, that pass shows six cards in the denomination partner bid.  RE-AIMED for
+        //  Bidding 9aaa17d: the position is no longer a gap but the modelled interference ladder, whose
+        //  PASS rung is "no fit and nothing to describe now" - so the asserted outcome is the same and
+        //  the reason is not: the silence is now an agreed answer.  The rungs of that ladder that DO
+        //  publish a promise are covered in TestCappellettiScope.
 
         private static readonly int[] InterferenceAuction =
             { NT(1), Bid(2, Suit.Clubs), BridgeBid.Double, Pass, NT(3), Pass, Pass, Pass };
@@ -495,7 +565,9 @@ namespace TestBots.Bridge
         public void InterferenceOverOurCappellettiBidStopsTheUncontestedAdvanceFromBeingClaimed()
         {
             var config = Config(null, "Cappelletti");
-            RequirePublishedGap(GapCappelletti, "interference over our Cappelletti bid",
+            RequireGapRetired(GapCappelletti, "interference over our Cappelletti bid",
+                nameof(InterferenceOverOurCappellettiBidStopsTheUncontestedAdvanceFromBeingClaimed));
+            RequireModelledPosition("Cappelletti", "AdvancerOverTheirInterference",
                 nameof(InterferenceOverOurCappellettiBidStopsTheUncontestedAdvanceFromBeingClaimed));
 
             var card = OpeningLead(0, InterferenceAuction, NT(3), 0, 1, ScopeHand, config);
@@ -510,26 +582,35 @@ namespace TestBots.Bridge
         //  C. DOUBLED / REDOUBLED 1NT ─────────────────────────────────────────────────────────────
         //
         //  dealer North.  1NT - X - XX - 2C - 3NT - P - P - P.  East's double is the Cappelletti
-        //  penalty double; South redoubles; West's 2C is the run-out the uncontested table describes
-        //  as "weak, 5+ clubs".  Over the redouble the engine falls through, so Play must too.
+        //  penalty double; South redoubles; West's 2C is the run-out.  RE-AIMED for Bidding 9aaa17d
+        //  (disclosed old->new): this used to be the published 'doubled or redoubled 1NT' gap, so Play
+        //  claimed nothing and the lead ignored partner's suit.  The engine now MODELS the position
+        //  (AdvanceOverTheirRedouble: Shows(suit, 5-13) with Points 0-9), so the artificial rungs are
+        //  off but the natural 5+ run-out promise is live - and the opening lead must find it.
 
         private static readonly int[] RedoubledAuction =
             { NT(1), BridgeBid.Double, BridgeBid.Redouble, Bid(2, Suit.Clubs), NT(3), Pass, Pass, Pass };
 
         [TestMethod]
-        public void ARunOutOverARedoubledOneNotrumpIsNotReadAsTheWeakClubRunOut()
+        public void AWeakRunOutOverTheirRedoubledOneNotrumpIsReadAsTheAgreedClubSuit()
         {
             var config = Config(null, "Cappelletti");
-            RequirePublishedGap(GapCappelletti, "doubled or redoubled",
-                nameof(ARunOutOverARedoubledOneNotrumpIsNotReadAsTheWeakClubRunOut));
+            RequireGapRetired(GapCappelletti, "doubled or redoubled",
+                nameof(AWeakRunOutOverTheirRedoubledOneNotrumpIsReadAsTheAgreedClubSuit));
+            RequireModelledPosition("Cappelletti", "AdvancerOverTheirRedouble",
+                nameof(AWeakRunOutOverTheirRedoubledOneNotrumpIsReadAsTheAgreedClubSuit));
 
             var card = OpeningLead(0, RedoubledAuction, NT(3), 0, 1, ScopeHand, config);
 
-            Assert.AreNotEqual(Suit.Clubs, card.suit,
-                $"2C over a redouble of their 1NT is outside the published agreement, so it must not be " +
-                $"read as the weak club run-out; got {card.StdNotation}");
-            Assert.AreEqual(Suit.Diamonds, card.suit,
-                "with no partner suit claimed the engine leads from East's own longest suit");
+            Assert.AreEqual(Suit.Clubs, card.suit,
+                $"the run-out over their redouble is the agreement's natural 5+ clubs, so partner's suit " +
+                $"must be led; got {card.StdNotation}");
+
+            //  And without the family there is no such agreement, so the same auction must fall back to
+            //  leading from the hand's own length - the claim above is the agreement's, not a rule.
+            var plain = OpeningLead(0, RedoubledAuction, NT(3), 0, 1, ScopeHand, Config());
+            Assert.AreEqual(Suit.Diamonds, plain.suit,
+                $"unconfigured, nothing promises clubs; got {plain.StdNotation}");
         }
 
         //  D & E. MODIFIED CAPPELLETTI DISPATCHES ON ROLE, NOT ON THE DENOMINATION BID ────────────

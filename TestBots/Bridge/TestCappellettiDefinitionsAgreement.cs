@@ -65,6 +65,50 @@ namespace TestBots.Bridge
         private static BridgeBotOptions Options(string variant) =>
             new BridgeBotOptions(new BridgeOptions(), Config(variant));
 
+        //  ── the after-pass sub-agreement, read from the export rather than hard-coded ─────────────
+        //
+        //  Two published trigger rows are decided by the CappellettiAfterPass agreement, so asking
+        //  about them with a spec that never carries the token measures a DIFFERENT agreement than
+        //  the one the row describes.  The set of positions the token moves is not invented here: it
+        //  is read from the export's own sub-agreement record, and both arms below additionally
+        //  require the token to change the answer on exactly those rows and to leave every other row
+        //  alone - so a stale or inflated `changesPositions` list reddens the arm instead of hiding.
+
+        private const string AfterPassToken = "CappellettiAfterPass";
+
+        private static HashSet<string> AfterPassPositions(JsonElement definitions)
+        {
+            var positions = new HashSet<string>();
+            if (!definitions.TryGetProperty("variantDiscriminator", out var discriminator)
+                || !discriminator.TryGetProperty("subAgreements", out var subs))
+                return positions;
+
+            foreach (var sub in subs.EnumerateArray())
+            {
+                if (sub.GetProperty("id").GetString() != AfterPassToken) continue;
+                foreach (var p in sub.GetProperty("changesPositions").EnumerateArray())
+                    positions.Add(p.GetString());
+            }
+
+            return positions;
+        }
+
+        private static string PositionOf(JsonElement row) =>
+            row.TryGetProperty("modelledPosition", out var p) && p.ValueKind == JsonValueKind.String
+                ? p.GetString() : null;
+
+        private static BridgeBotOptions OptionsWithAfterPass(string variant)
+        {
+            var config = BridgeBiddingConfiguration.Resolve(
+                null, $"{variant},{AfterPassToken}", null, null, out var error);
+            Assert.IsNull(error, $"Play's resolver refused {variant} + {AfterPassToken}: {error}");
+            Assert.IsNotNull(config);
+            Assert.IsTrue((config.ConventionsSpecification ?? "").Contains(AfterPassToken),
+                $"Play's resolver dropped {AfterPassToken} on the way through: it carried " +
+                $"'{config.ConventionsSpecification}' onward instead of the engine's own spec");
+            return new BridgeBotOptions(new BridgeOptions(), config);
+        }
+
         /// <summary>
         /// The export spells the dealer as a single letter ("N") and the probed seat as a full name
         /// ("East").  Both are accepted; anything else is a shape change this cross-check must not
@@ -167,8 +211,14 @@ namespace TestBots.Bridge
         public void PlayAgreesWithEveryRowOfTheEnginesOwnTriggerTruthTable()
         {
             var definitions = Definitions();
+            var afterPass = AfterPassPositions(definitions);
+            Assert.IsTrue(afterPass.Count > 0,
+                "the export publishes no sub-agreement positions, so the after-pass rows below would " +
+                "be probed with a spec that cannot reach them");
+
             var checkedRows = 0;
             var appliesRows = 0;
+            var movedByAgreement = 0;
 
             foreach (var variant in definitions.GetProperty("variants").EnumerateArray())
             {
@@ -177,6 +227,7 @@ namespace TestBots.Bridge
                     $"the export names a variant this cross-check does not cover: {variantId}");
 
                 var options = Options(variantId);
+                var agreed = OptionsWithAfterPass(variantId);
                 var liveGaps = BridgeBidding.BiddingIdentifiers
                     .UnsupportedContinuationsForConvention(variantId).ToList();
 
@@ -187,20 +238,47 @@ namespace TestBots.Bridge
                     var seat = ParseSeat(row.GetProperty("seat").GetString());
                     var auction = ParseAuction(row.GetProperty("auction").GetString());
                     var expected = row.GetProperty("cappellettiApplies").GetBoolean();
+                    var sensitive = afterPass.Contains(PositionOf(row));
 
                     Assert.IsTrue(auction.Count > 0, $"{variantId} / {label}: the export probed an empty auction");
 
+                    //  Every row is asked BOTH ways.  A row the export lists among the positions the
+                    //  after-pass token moves must flip with the token and match the published answer
+                    //  on exactly one side of it; a row it does not list must match on BOTH sides.  That
+                    //  is the falsifiable form: it reddens if the token stops moving a listed position,
+                    //  if it moves one the export does not list, or if Play's probe cannot carry it.
                     var answer = CappellettiScope.AskForSeat(auction, dealer, seat, options);
+                    var agreedAnswer = CappellettiScope.AskForSeat(auction, dealer, seat, agreed);
                     Assert.AreNotEqual(CappellettiScopeAnswer.CouldNotAsk, answer,
                         $"{variantId} / {label}: Play could not ask the engine about " +
-                        $"{row.GetProperty("auction").GetString()}, so nothing was compared");
+                        $"{row.GetProperty("auction").GetString()} with '{variantId}', so nothing was compared");
+                    Assert.AreNotEqual(CappellettiScopeAnswer.CouldNotAsk, agreedAnswer,
+                        $"{variantId} / {label}: Play could not ask the engine about " +
+                        $"{row.GetProperty("auction").GetString()} with '{variantId},{AfterPassToken}'");
 
-                    var actual = answer == CappellettiScopeAnswer.Applies;
-                    Assert.IsTrue(expected == actual,
-                        $"{variantId} / {label} ({row.GetProperty("auction").GetString()}, dealer " +
-                        $"{row.GetProperty("dealer").GetString()}, seat {row.GetProperty("seat").GetString()}): " +
-                        $"the export says cappellettiApplies={expected} but Play's card-play trigger scope " +
-                        $"answered {answer}. Reason published by the engine: {ReasonOf(row)}");
+                    var offActual = answer == CappellettiScopeAnswer.Applies;
+                    var onActual = agreedAnswer == CappellettiScopeAnswer.Applies;
+                    var matchesOff = offActual == expected;
+                    var matchesOn = onActual == expected;
+
+                    if (sensitive)
+                    {
+                        Assert.IsTrue(matchesOff != matchesOn,
+                            $"{variantId} / {label}: the export lists '{PositionOf(row)}' among the positions " +
+                            $"{AfterPassToken} moves, but Play answers {answer} with it off and {agreedAnswer} " +
+                            "with it on - the token changes nothing, or changes both sides of a row that names " +
+                            "only one agreement state");
+                        movedByAgreement++;
+                    }
+                    else
+                    {
+                        Assert.IsTrue(matchesOff && matchesOn,
+                            $"{variantId} / {label} ({row.GetProperty("auction").GetString()}, dealer " +
+                            $"{row.GetProperty("dealer").GetString()}, seat {row.GetProperty("seat").GetString()}): " +
+                            $"the export says cappellettiApplies={expected} but Play's card-play trigger scope " +
+                            $"answered {answer} (and {agreedAnswer} with {AfterPassToken} agreed). " +
+                            $"Reason published by the engine: {ReasonOf(row)}");
+                    }
 
                     //  A row the engine flags as a NEAR MISS is one it treats as Cappelletti-shaped but
                     //  outside the agreement, and it names the published gap it falls into.  That name
@@ -231,6 +309,9 @@ namespace TestBots.Bridge
                 "let a scope that always answers 'no' pass");
             Assert.IsTrue(checkedRows - appliesRows >= VariantIds.Length,
                 "a table with no negative rows would let a scope that always answers 'yes' pass");
+            Assert.IsTrue(movedByAgreement >= VariantIds.Length,
+                $"only {movedByAgreement} rows were shown to depend on {AfterPassToken}; if the export " +
+                "lists positions the token does not move, the agreement claim is untested");
         }
 
         [TestMethod]
@@ -240,8 +321,10 @@ namespace TestBots.Bridge
             //  auction can still take a 2-level bid, append that bid and ask whether Play TAGS it
             //  Cappelletti.  This is the layer that moves an opening lead, so agreeing about the scope
             //  is not enough - the interpreter has to agree too.  Rows that cannot be extended are
-            //  counted and named, never silently dropped.
+            //  counted and named, never silently dropped.  Rows whose published answer depends on the
+            //  after-pass sub-agreement are probed WITH it, for the same reason the scope arm does.
             var definitions = Definitions();
+            var afterPass = AfterPassPositions(definitions);
             var checkedRows = 0;
             var positives = 0;
             var negatives = 0;
@@ -251,6 +334,7 @@ namespace TestBots.Bridge
             {
                 var variantId = variant.GetProperty("id").GetString();
                 var options = Options(variantId);
+                var agreed = OptionsWithAfterPass(variantId);
 
                 foreach (var row in variant.GetProperty("trigger").GetProperty("probedPositions").EnumerateArray())
                 {
@@ -276,14 +360,22 @@ namespace TestBots.Bridge
                     }
 
                     var extended = auction.Concat(new[] { next.Value }).ToList();
-                    var interpreted = InterpretedBid.InterpretHistory(new BridgeBidHistory(extended), options);
-                    var claimed = interpreted[auction.Count].BidConvention == BidConvention.Cappelletti;
+                    var claimed = InterpretedBid.InterpretHistory(new BridgeBidHistory(extended), options)
+                        [auction.Count].BidConvention == BidConvention.Cappelletti;
+                    var claimedAgreed = InterpretedBid.InterpretHistory(new BridgeBidHistory(extended), agreed)
+                        [auction.Count].BidConvention == BidConvention.Cappelletti;
                     var expected = row.GetProperty("cappellettiApplies").GetBoolean();
 
-                    Assert.IsTrue(expected == claimed,
-                        $"{variantId} / {label}: Play tagged the appended 2-level call as " +
-                        $"Cappelletti={claimed} where the engine's own truth table says " +
-                        $"cappellettiApplies={expected}");
+                    //  Same rule as the scope arm: the appended call is read under both agreement
+                    //  states, and the published answer must be reproduced by the state the row
+                    //  describes - while the token must not be able to move a row it does not claim.
+                    Assert.IsTrue(afterPass.Contains(PositionOf(row))
+                            ? (claimed != claimedAgreed) && (claimed == expected || claimedAgreed == expected)
+                            : claimed == expected && claimedAgreed == expected,
+                        $"{variantId} / {label} (probed with '{options.Configuration.ConventionsSpecification}' " +
+                        $"and '{agreed.Configuration.ConventionsSpecification}'): Play tagged the appended " +
+                        $"2-level call as Cappelletti={claimed}/{claimedAgreed} where the engine's own truth " +
+                        $"table says cappellettiApplies={expected}");
                     checkedRows++;
                     if (expected) positives++; else negatives++;
                 }

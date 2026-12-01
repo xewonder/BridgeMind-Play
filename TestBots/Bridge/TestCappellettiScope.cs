@@ -134,7 +134,9 @@ namespace TestBots.Bridge
             //  The seat that bids 2C has already passed, so the trigger is not live for it.
             var passedHand = Scope(new[] { Pass, NT(1), Pass, Pass }, 4, options);
             Assert.AreEqual(CappellettiScopeAnswer.DoesNotApply, passedHand,
-                "the authoritative treatment publishes a passed hand as a Cappelletti gap");
+                "with the CappellettiAfterPass agreement OFF - which is the default and what a bare " +
+                "variant token means - the engine's own answer for a passed hand is PassedHandAgreementOff" +
+                "NaturalLadder, i.e. a modelled natural answer and NOT a Cappelletti trigger");
 
             Assert.IsFalse(PlayClaimsCappelletti(auction, 4, options),
                 "Play must not read a passed-hand 2C as Cappelletti while the authoritative engine " +
@@ -144,6 +146,54 @@ namespace TestBots.Bridge
             //  simply switching the convention off.
             Assert.IsTrue(PlayClaimsCappelletti(new[] { NT(1), Pass, Pass, Bid(2, Suit.Clubs) }, 3, options),
                 "the same 2C by an unpassed hand must still be read as Cappelletti");
+        }
+
+        /// <summary>
+        /// THE POSITION 9aaa17d ADDED: the same seat, the same auction, the same 2C, with the
+        /// CappellettiAfterPass sub-agreement agreed.  This is a MINIMAL PAIR with the arm above - one
+        /// token on the wire is the only difference - and it proves three things at once: Play's
+        /// resolver carries the token instead of deleting it, the scope probe follows the engine to the
+        /// newly modelled position, and the interpreter's claim moves with the scope answer rather than
+        /// with the shape of the auction.
+        /// </summary>
+        [TestMethod]
+        public void TheSamePassedHandIsInsideTheScopeOnceTheAfterPassAgreementIsAgreed()
+        {
+            var agreed = Options(BridgeBiddingConfiguration.Resolve(
+                null, "Cappelletti,CappellettiAfterPass", null, null, out var error));
+            Assert.IsNull(error, $"Play's resolver refused the after-pass token: {error}");
+            Assert.IsTrue((agreed.Configuration.ConventionsSpecification ?? "").Contains("CappellettiAfterPass"),
+                "Play's resolver must carry the engine's canonical spec, not rebuild it from its own " +
+                "variant enum - dropping this token is the defect fixed at Play f4ae425");
+
+            var auction = new[] { Pass, NT(1), Pass, Pass, Bid(2, Suit.Clubs) };
+
+            Assert.AreEqual(CappellettiScopeAnswer.Applies,
+                Scope(new[] { Pass, NT(1), Pass, Pass }, 4, agreed),
+                "the engine's Published reason for this seat with the agreement on is " +
+                "PassedHandOverTheirOneNotrump, so Play must hear the same answer");
+
+            Assert.IsTrue(PlayClaimsCappelletti(auction, 4, agreed),
+                "Play's card-play interpretation must read the passed-hand 2C as the convention call " +
+                "once the pair agreed it");
+
+            //  The unpassed hand is unaffected by the token: it was already in scope.
+            Assert.IsTrue(PlayClaimsCappelletti(new[] { NT(1), Pass, Pass, Bid(2, Suit.Clubs) }, 3, agreed),
+                "the token must not narrow the scope for a hand that never passed");
+        }
+
+        /// <summary>
+        /// A token that is illegal on its own must not be accepted by Play's resolver either - the
+        /// sub-agreement has no meaning without one of the two variants (engine:
+        /// <c>ConventionSet</c> refuses it, BiddingIdentifiers.SubAgreementDependencies).
+        /// </summary>
+        [TestMethod]
+        public void TheAfterPassTokenAloneIsRefusedByPlaysResolver()
+        {
+            var config = BridgeBiddingConfiguration.Resolve(null, "CappellettiAfterPass", null, null, out var error);
+            Assert.IsTrue(error != null || config == null,
+                "Play accepted the sub-agreement without a Cappelletti variant, which the authoritative " +
+                "engine refuses; Play would then bid a variant the pair never agreed");
         }
 
         [TestMethod]
@@ -294,12 +344,18 @@ namespace TestBots.Bridge
         {
             var options = Options(Config(null, "Cappelletti"));
 
-            //  (1NT) - 2C - (X) - P.  Uncontested, passing the one-suited 2C shows six clubs.  Over a
-            //  double the authoritative engine hands the position to the generic competitive ladder,
-            //  so Play must not publish the six-club promise either.
+            //  UPDATED for the Bidding pin at 9aaa17d, disclosed old->new.  OLD justification: this was
+            //  the published 'interference over our Cappelletti bid' GAP, so Play fell through to the
+            //  generic competitive ladder.  NEW: the position is MODELLED (export modelledPosition
+            //  AdvancerOverTheirInterference) and the engine's interference ladder answers it - but the
+            //  rung for PASS is "no fit and nothing to describe now", which publishes no length, so the
+            //  asserted outcome is unchanged while its reason is not: the silence is now an AGREED
+            //  answer, not an unimplemented one.  The rungs that do publish a promise over interference
+            //  (a new suit, 2NT, the takeout double) have their own arms below.
             var contested = Interpret(new[] { NT(1), Bid(2, Suit.Clubs), Double, Pass }, options)[3];
             Assert.AreEqual(0, contested.HandShape[Suit.Clubs].Min,
-                "a pass over interference must not be read as '6+ clubs in the denomination partner bid'");
+                "over their double the interference ladder's pass is 'nothing to describe now', so it " +
+                "must not be read as the uncontested '6+ clubs in the denomination partner bid'");
 
             var uncontested = Interpret(new[] { NT(1), Bid(2, Suit.Clubs), Pass, Pass }, options)[3];
             Assert.AreEqual(6, uncontested.HandShape[Suit.Clubs].Min,
@@ -308,19 +364,107 @@ namespace TestBots.Bridge
         }
 
         [TestMethod]
-        public void AnAdvanceAfterARedoubleOfOurPenaltyDoubleIsNotReadAsAWeakRunOut()
+        public void ANewSuitByTheAdvancerOverTheirInterferenceIsNaturalFiveCardAndTheDoubleIsTakeout()
         {
+            //  THE POSITIONS 9aaa17d ADDED TO THE AGREEMENT, asserted at the interpretation layer.
+            //  The engine publishes both of them (BridgeBidder/Conventions/Cappelletti.cs
+            //  InterferenceLadder: Shows(bid, Shape(suit,5,13)) and the takeout double with
+            //  Shape(theirSuit,0,2) + Shape(each other,3,13)), so Play must publish the same - a
+            //  leader drawing the wrong inference about partner's suit is the failure this prevents.
             var options = Options(Config(null, "Cappelletti"));
 
-            //  (1NT) - X - (XX) - 2C.  Uncontested, 2C over the penalty double is a weak run-out
-            //  promising five clubs.  Over the redouble the engine falls through, so Play must too.
-            var contested = Interpret(new[] { NT(1), Double, Redouble, Bid(2, Suit.Clubs) }, options)[3];
-            Assert.AreEqual(0, contested.HandShape[Suit.Clubs].Min,
-                "a run-out over a redouble is not part of the published agreement");
+            //  (1NT)-2C-(2H)-2S: natural, 5+ spades, non-forcing, capped at ten.
+            var suit = Interpret(new[] { NT(1), Bid(2, Suit.Clubs), Bid(2, Suit.Hearts), Bid(2, Suit.Spades) }, options)[3];
+            Assert.AreEqual(5, suit.HandShape[Suit.Spades].Min,
+                "the ladder's new suit is natural 5+, so the lead must be able to find spades");
+            Assert.AreEqual(0, suit.HandShape[Suit.Hearts].Min, "it promises nothing about their suit");
 
+            //  (1NT)-2C-(2H)-X: takeout of the unbid suits, NOT the penalty double Play's generic
+            //  advance reading gives it.  This one was a real disagreement before the fix: Play
+            //  published "Penalty double" for a call the agreement defines as shortness.
+            var takeout = Interpret(new[] { NT(1), Bid(2, Suit.Clubs), Bid(2, Suit.Hearts), Double }, options)[3];
+            Assert.AreEqual(BidConvention.TakeoutDouble, takeout.BidConvention,
+                $"a double of their interfering suit is takeout, got '{takeout.Description}'");
+            Assert.IsTrue(takeout.HandShape[Suit.Hearts].Max <= 2,
+                "a takeout double must publish shortness in their suit");
+            Assert.IsTrue(takeout.HandShape[Suit.Diamonds].Min >= 3 && takeout.HandShape[Suit.Spades].Min >= 3,
+                "and length in the suits partner may play");
+        }
+
+        [TestMethod]
+        public void ARebidByTheOvercallerOverTheirInterferenceKeepsItsNaturalLengthPromise()
+        {
+            //  (1NT)-2C-(P)-2D-(3C)-3D: partner relayed, they interfered at the 3-level, and the
+            //  overcaller bids its own suit.  Engine: PositionOvercallerRebidOverTheirInterference,
+            //  `naming && rung == Rung.OneSuited ? 6 : 5` - six clubs/diamonds for a one-suited
+            //  overcall, five otherwise.  Play published nothing here before 9aaa17d was mirrored, so
+            //  the partner's suit was invisible to the opening leader; this arm holds the two together.
+            var options = Options(Config(null, "Cappelletti"));
+
+            var rebid = Interpret(new[]
+            {
+                NT(1), Bid(2, Suit.Clubs), Pass, Bid(2, Suit.Diamonds), Bid(3, Suit.Clubs), Bid(3, Suit.Diamonds)
+            }, options)[5];
+
+            Assert.AreEqual(6, rebid.HandShape[Suit.Diamonds].Min,
+                $"a one-suited overcaller's own suit over their interference is 6+, got '{rebid.Description}'");
+
+            //  The advancer's own new suit over their interference is five, not six - the length
+            //  follows the engine's rule that only the one-suited OVERCALLER names six.
+            var advancer = Interpret(new[]
+            {
+                NT(1), Bid(2, Suit.Clubs), Bid(2, Suit.Diamonds), Bid(2, Suit.Hearts)
+            }, options)[3];
+            Assert.AreEqual(5, advancer.HandShape[Suit.Hearts].Min,
+                $"the advancer's natural suit over their interference is 5+, got '{advancer.Description}'");
+            Assert.IsTrue(advancer.Points.Max <= 10,
+                "and it is non-forcing, capped at the engine's ten points");
+        }
+
+        [TestMethod]
+        public void AWeakRunOutOverTheirRedoubleOfOurPenaltyDoubleIsTheAgreedNaturalSuit()
+        {
+            //  RENAMED AND RE-AIMED for the Bidding pin at 9aaa17d, disclosed old->new.  OLD (this was
+            //  `AnAdvanceAfterARedoubleOfOurPenaltyDoubleIsNotReadAsAWeakRunOut`): 'doubled or redoubled
+            //  1NT' was a published GAP, so Play claimed nothing and the arm asserted HandShape 0.  NEW:
+            //  AdvanceOverTheirRedouble is a modelled position and publishes Shape(suit,5,13) +
+            //  Points((0,9)) for the run-out, so Play must publish the SAME promise - the old assertion
+            //  was a genuine disagreement with the engine, not a conservative choice.
+            var options = Options(Config(null, "Cappelletti"));
+
+            //  (1NT)-X-(XX)-2C: the natural weak run-out, 5+ clubs.
+            var contested = Interpret(new[] { NT(1), Double, Redouble, Bid(2, Suit.Clubs) }, options)[3];
+            Assert.AreEqual(5, contested.HandShape[Suit.Clubs].Min,
+                $"a run-out over their redouble is the agreed natural suit, got '{contested.Description}'");
+            Assert.IsTrue(contested.Points.Max <= 9,
+                "and it is weak, which is what makes it a run-out rather than a competitive bid");
+
+            //  (1NT)-X-(XX)-2NT: both minors, run-out.
+            var bothMinors = Interpret(new[] { NT(1), Double, Redouble, Bid(2, Suit.Unknown) }, options)[3];
+            Assert.IsTrue(bothMinors.HandShape[Suit.Clubs].Min >= 4 && bothMinors.HandShape[Suit.Diamonds].Min >= 4,
+                $"2NT over their redouble is both minors, got '{bothMinors.Description}'");
+
+            //  (1NT)-X-(XX)-X: values for penalty, so partner must NOT read it as a run-out.
+            var values = Interpret(new[] { NT(1), Double, Redouble, Double }, options)[3];
+            Assert.IsTrue(values.Points.Min >= 15,
+                $"a double of their redouble shows penalty values, got '{values.Description}'");
+
+            //  The uncontested run-out is unchanged - the redouble is the only difference.
             var uncontested = Interpret(new[] { NT(1), Double, Pass, Bid(2, Suit.Clubs) }, options)[3];
             Assert.AreEqual(5, uncontested.HandShape[Suit.Clubs].Min,
                 "uncontested, the same 2C is still the weak run-out with 5+ clubs");
+        }
+
+        [TestMethod]
+        public void TheRunOutPromiseIsGatedOnTheFamilyBeingConfiguredAtAll()
+        {
+            //  Negative control for the arm above: with no Cappelletti configured, the same auction
+            //  must publish nothing, so the promise above is demonstrably the AGREEMENT's and not a
+            //  general rule about suits that Play would have applied anyway.
+            var plain = Interpret(new[] { NT(1), Double, Redouble, Bid(2, Suit.Clubs) },
+                Options(Config(null, null)))[3];
+            Assert.AreEqual(0, plain.HandShape[Suit.Clubs].Min,
+                $"without the family, Play must not claim the Cappelletti run-out; got '{plain.Description}'");
         }
 
         [TestMethod]
@@ -337,12 +481,22 @@ namespace TestBots.Bridge
             Assert.AreEqual(0, clean[3].HandShape[Suit.Hearts].Min, "the relay promises nothing about hearts");
             Assert.AreEqual(6, clean[5].HandShape[Suit.Hearts].Min, "passing the modified relay shows six hearts");
 
-            //  The same six calls with a double substituted for the opener's pass over our 2D: the
-            //  relay-pass meaning must NOT be claimed, because the chain is contested.
+            //  UPDATED for the Bidding pin at 9aaa17d, disclosed old->new.  OLD: their double three
+            //  calls earlier killed the whole chain (a chain-wide interference test), so the pass was
+            //  asserted silent.  NEW: the engine decides each seat by what immediately precedes it and
+            //  says plainly that a double does not delete the agreement, so partner's relay-pass here
+            //  IS the agreed six-heart meaning.  The interference that does stop it - their BID in
+            //  front of this seat - is the next fixture.
             var contested = Interpret(
                 new[] { NT(1), Bid(2, Suit.Diamonds), Double, Bid(2, Suit.Hearts), Pass, Pass }, options);
-            Assert.AreEqual(0, contested[5].HandShape[Suit.Hearts].Min,
-                "with interference over our Cappelletti bid the modified relay-pass meaning is off");
+            Assert.AreEqual(6, contested[5].HandShape[Suit.Hearts].Min,
+                "their double of our convention call does not delete the relay-pass meaning: the engine " +
+                "reaches this seat over a pass, so Play must show the six hearts it now publishes");
+
+            var bidInFront = Interpret(
+                new[] { NT(1), Bid(2, Suit.Diamonds), Double, Bid(2, Suit.Hearts), Bid(2, Suit.Spades), Pass }, options);
+            Assert.AreEqual(0, bidInFront[5].HandShape[Suit.Hearts].Min,
+                "but over their 2S the pass is the interference ladder's 'nothing to describe', not the relay-pass");
         }
 
         //  ── the coupling: Play's claim follows the authoritative answer, wherever it moves ───────

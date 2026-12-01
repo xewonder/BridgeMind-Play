@@ -73,7 +73,25 @@ namespace BridgeMindPlay.Api
                     Describe(BiddingIdentifiers.SupportForConvention(id!)),
                     BiddingIdentifiers.SupportForConvention(id!) == BiddingSupport.Full,
                     BiddingIdentifiers.IncompatibleWith(id!),
-                    BiddingIdentifiers.UnsupportedContinuationsForConvention(id!)))
+                    BiddingIdentifiers.UnsupportedContinuationsForConvention(id!),
+                    //  THE FUNDAMENTALS CLAIM, PROJECTED NOT INVENTED.
+                    //
+                    //  Until now this response published `support` and the named gaps and nothing
+                    //  else, and `support` is derived from the gap list.  A convention that honestly
+                    //  declares legitimate SCOPE exclusions can never empty that list, so a consumer
+                    //  reading this endpoint could not tell "every position this agreement can reach
+                    //  is modelled, and two positions were never agreed" from "the engine cannot bid
+                    //  this".  The one front end that asks had to keep its own pinned copy of the
+                    //  answer - which is a fixture, not a capability response.
+                    //
+                    //  The claim now comes from the pinned engine itself, through the same
+                    //  BiddingIdentifiers registry every other value on this wire comes from:
+                    //  Cappelletti.FundamentalsReport replays Cappelletti.ReachablePositions through
+                    //  the gate /suggest-bid actually bids through.  Nothing in this file computes,
+                    //  defaults or infers it.  A build of the engine that has not measured the
+                    //  claim - or that measured it and found positions unmodelled - publishes null
+                    //  or `complete: false` here, and the consumer's gate stays shut.
+                    FundamentalsOf(id!)))
                 .ToList();
 
             var rejected = BiddingIdentifiers.RejectedTokens
@@ -211,7 +229,37 @@ namespace BridgeMindPlay.Api
 
         private static string Describe(BiddingSupport support) =>
             support == BiddingSupport.Full ? "full" : "partial";
+
+        /// <summary>
+        /// Projects the pinned engine's own per-position fundamentals claim.  Returns null - and
+        /// ONLY null - when the engine publishes no claim for the identifier.  This method contains
+        /// no decision: it reads <see cref="BiddingIdentifiers.FundamentalsForConvention"/> and
+        /// copies it.  If it ever grows a fallback, a default, or a value derived from
+        /// <c>support</c>, it stops being a projection and a consumer can no longer trust the field.
+        /// </summary>
+        private static ConventionFundamentalsDescriptor? FundamentalsOf(string canonicalConventionId)
+        {
+            var claim = BiddingIdentifiers.FundamentalsForConvention(canonicalConventionId);
+            return claim == null
+                ? null
+                : new ConventionFundamentalsDescriptor(
+                    claim.Complete, claim.Modelled, claim.Unmodelled, claim.ScopeExclusions,
+                    claim.ReachablePositionCount, claim.MeasuredBy);
+        }
     }
+
+    /// <summary>
+    /// The engine's measured completeness claim for one convention, copied out of the pinned
+    /// engine.  Null means the engine says nothing about this identifier, which is a different
+    /// statement from <c>complete: false</c> and must never be collapsed into it.
+    /// </summary>
+    public sealed record ConventionFundamentalsDescriptor(
+        bool Complete,
+        IReadOnlyList<string> Modelled,
+        IReadOnlyList<string> Unmodelled,
+        IReadOnlyList<string> ScopeExclusions,
+        int ReachablePositionCount,
+        string MeasuredBy);
 
     public sealed record SystemDescriptor(
         string Id,
@@ -226,7 +274,8 @@ namespace BridgeMindPlay.Api
         string Support,
         bool Selectable,
         IReadOnlyList<string> IncompatibleWith,
-        IReadOnlyList<string> UnsupportedContinuations);
+        IReadOnlyList<string> UnsupportedContinuations,
+        ConventionFundamentalsDescriptor? Fundamentals);
 
     public sealed record RejectedTokenDescriptor(string Token, string Reason);
 

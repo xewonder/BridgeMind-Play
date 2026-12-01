@@ -67,11 +67,20 @@ namespace Trickster.Bots
         public static readonly BridgeBiddingConfiguration Unconfigured =
             new BridgeBiddingConfiguration(BiddingSystemKind.Unspecified, CappellettiVariant.None);
 
-        private BridgeBiddingConfiguration(BiddingSystemKind system, CappellettiVariant cappelletti)
+        private BridgeBiddingConfiguration(
+            BiddingSystemKind system, CappellettiVariant cappelletti, string conventionsSpecification = null)
         {
             System = system;
             Cappelletti = cappelletti;
+            ConventionsOverride = conventionsSpecification;
         }
+
+        /// <summary>
+        /// The engine-canonical specification resolved from the wire, when one was carried.
+        /// Null means "derive it from <see cref="Cappelletti"/>", which is the historical path
+        /// and the one every configuration built without a conventions string still takes.
+        /// </summary>
+        private string ConventionsOverride { get; }
 
         /// <summary>The opening structure both partnerships play.</summary>
         public BiddingSystemKind System { get; }
@@ -147,6 +156,10 @@ namespace Trickster.Bots
         {
             get
             {
+                //  A carried specification wins: it is the authoritative ConventionSet's own
+                //  canonical form, so a token this build does not model still reaches the engine
+                //  that does.  Falls through to the variant switch when nothing was carried.
+                if (!string.IsNullOrEmpty(ConventionsOverride)) return ConventionsOverride;
                 switch (Cappelletti)
                 {
                     case CappellettiVariant.Standard:
@@ -242,7 +255,33 @@ namespace Trickster.Bots
                 variant = explicitVariant.Value;
             }
 
-            return new BridgeBiddingConfiguration(kind, variant);
+            //  THE SPECIFICATION SENT ONWARD IS THE ENGINE'S OWN, NOT A RECONSTRUCTION.
+            //  Until here this layer rebuilt the conventions string from its three-value variant
+            //  enum, which silently deleted every token the authoritative ConventionSet had just
+            //  accepted.  That is not cosmetic: the passed-hand agreement (CappellettiAfterPass)
+            //  travels as one of those tokens, so a pair that agreed it had it stripped in Play's
+            //  resolver and the bidding engine answered the auction as if the agreement were off -
+            //  Play then defended a natural overcall the table had actually bid as artificial.
+            //  Gated on the family being active so a configuration with no Cappelletti variant keeps
+            //  its historical null (natural bidding) exactly as before.
+            var carried = variant != CappellettiVariant.None ? set.ToSpecificationString() : null;
+            if (variant != CappellettiVariant.None && carried.IndexOf(
+                    VariantToken(variant), StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                carried = string.IsNullOrEmpty(carried)
+                    ? VariantToken(variant)
+                    : carried + "," + VariantToken(variant);
+            }
+
+            return new BridgeBiddingConfiguration(kind, variant, carried);
+        }
+
+        /// <summary>The canonical identifier for a variant, from the authoritative identifiers.</summary>
+        private static string VariantToken(CappellettiVariant variant)
+        {
+            return variant == CappellettiVariant.Modified
+                ? BiddingIdentifiers.ModifiedCappelletti
+                : BiddingIdentifiers.Cappelletti;
         }
 
         /// <summary>The two accepted spellings of <see cref="CappellettiVariant"/>.</summary>

@@ -160,7 +160,13 @@ namespace TricksterBots.Bots.Bridge
             throw new Exception("Unable to convert from Bridgit suit");
         }
 
-        private static BridgeBidding.Call ToBridgitBid(int bidValue)
+        /// <summary>
+        /// Encodes one Play bid value as a BridgeMind-Bidding <see cref="BridgeBidding.Call"/>.
+        /// Internal rather than private because <c>Trickster.Bots.CappellettiScope</c> needs the
+        /// identical mapping to replay an auction prefix through the authoritative engine; two
+        /// copies of this switch would be two places for the encoding to drift.
+        /// </summary>
+        internal static BridgeBidding.Call ToBridgitBid(int bidValue)
         {
             switch (bidValue)
             {

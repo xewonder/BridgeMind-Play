@@ -34,13 +34,17 @@ namespace Trickster.Bots
                 return true;
             }
 
-            if (bid.BidPhase == BidPhase.Advance && bid.History[bid.Index - 2].BidConvention == BidConvention.Cappelletti)
+            if (bid.BidPhase == BidPhase.Advance
+                && bid.History[bid.Index - 2].BidConvention == BidConvention.Cappelletti
+                && Uncontested(bid, bid.Index - 2))
             {
                 InterpretAdvance(bid.History[bid.Index - 2], bid, modified);
                 return true;
             }
 
-            if (bid.Index >= 4 && bid.History[bid.Index - 4].BidConvention == BidConvention.Cappelletti)
+            if (bid.Index >= 4
+                && bid.History[bid.Index - 4].BidConvention == BidConvention.Cappelletti
+                && Uncontested(bid, bid.Index - 4))
             {
                 InterpretRebid(bid.History[bid.Index - 4], bid.History[bid.Index - 2], bid, modified);
                 return true;
@@ -48,10 +52,34 @@ namespace Trickster.Bots
 
             if (bid.Index >= 6
                 && bid.History[bid.Index - 6].BidConvention == BidConvention.Cappelletti
-                && bid.History[bid.Index - 4].BidConvention == BidConvention.AskingForMinor)
+                && bid.History[bid.Index - 4].BidConvention == BidConvention.AskingForMinor
+                && Uncontested(bid, bid.Index - 6))
                 return InterpretAdvanceRebid(bid.History[bid.Index - 6], bid);
 
             return false;
+        }
+
+        /// <summary>
+        /// True when the opponents said nothing but Pass between our Cappelletti overcall (at
+        /// <paramref name="overcallIndex"/>) and the call now being interpreted.
+        ///
+        /// This is the play-side mirror of the authoritative engine's own <c>Uncontested</c> test,
+        /// which offers the descriptive advances ONLY when the intervening call was a Pass and
+        /// otherwise hands the position to the generic competitive ladder.  A double or a redouble of
+        /// our overcall, or any real bid over it, therefore stops Play claiming an advance meaning -
+        /// and the fall-through is the same one the engine takes, not a switch to "natural bidding
+        /// while Cappelletti is configured".  Reading a contested advance with the uncontested table
+        /// would publish a promise the partnership never made.
+        ///
+        /// Opponent calls sit at odd offsets from our overcall: overcall+1, overcall+3, ...
+        /// </summary>
+        private static bool Uncontested(InterpretedBid bid, int overcallIndex)
+        {
+            for (var i = overcallIndex + 1; i < bid.Index; i += 2)
+                if (bid.History[i].bid != BidBase.Pass)
+                    return false;
+
+            return true;
         }
 
         private static void Advance2C(InterpretedBid advance)
@@ -658,7 +686,15 @@ namespace Trickster.Bots
                 }
         }
 
-        //  Cappelletti is used only for overcalling 1NT at the 2-level
+        //  Cappelletti is used only for overcalling 1NT at the 2-level.
+        //
+        //  This is the CHEAP SHAPE TEST: a 2-level call (or a double) in the overcall phase whose
+        //  last non-pass predecessor is an opening 1NT.  It is necessary but it is not the whole
+        //  trigger scope - it also fires on a passed hand and on the overcaller's second call, both
+        //  of which the authoritative engine excludes.  So the shape test is used only as a
+        //  pre-filter that keeps the expensive question rare, and the binding answer comes from
+        //  CappellettiScope, which asks BridgeBidding.Cappelletti.AppliesAt.  When the bidding side
+        //  widens or narrows that predicate, Play's card-play reading follows with no edit here.
         private static bool IsCappelletti(InterpretedBid bid)
         {
             if (bid.BidPhase != BidPhase.Overcall || bid.bidIsDeclare && bid.declareBid.level > 2)
@@ -669,7 +705,10 @@ namespace Trickster.Bots
             if (last.BidPhase != BidPhase.Opening)
                 return false;
 
-            return last.bidIsDeclare && last.declareBid.suit == Suit.Unknown && last.declareBid.level == 1;
+            if (!last.bidIsDeclare || last.declareBid.suit != Suit.Unknown || last.declareBid.level != 1)
+                return false;
+
+            return CappellettiScope.TriggerIsLive(bid.History.Select(b => b.bid).ToList(), bid.Index, bid.Options);
         }
     }
 }

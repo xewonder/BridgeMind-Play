@@ -312,6 +312,75 @@ namespace BridgeMindPlay.Api.Tests
         }
 
         [TestMethod]
+        public async Task ServedCapabilitiesCarryTheEnginesOwnFundamentalsClaim()
+        {
+            //  WHY THIS TEST EXISTS, and why it is read off the SOCKET rather than off the registry.
+            //  The pinned export at the current Bridgit commit publishes
+            //  `variants[].registry.fundamentals.complete = true`, and for a long time that was the
+            //  only place the claim existed.  The SERVED descriptor carried `support` and the gap
+            //  list, and nothing else - so a consumer that asked this endpoint for an availability
+            //  answer could never get one, and BridgeMind-Greta was left to decide convention
+            //  availability from a fixture it shipped with.  A release whose "live capability"
+            //  contract cannot be satisfied by its own live response is not live, however many
+            //  tests pass over a hand-built object.
+            //
+            //  This asserts the served JSON.  Every value is compared against the engine, so the
+            //  test cannot be satisfied by hard-coding a claim into the response.
+            var body = await _client.GetStringAsync("/bidding-capabilities");
+            using var doc = JsonDocument.Parse(body);
+
+            foreach (var id in new[] { BiddingIdentifiers.Cappelletti, BiddingIdentifiers.ModifiedCappelletti })
+            {
+                var entry = doc.RootElement.GetProperty("conventions").EnumerateArray()
+                    .First(c => c.GetProperty("id").GetString() == id);
+
+                Assert.IsTrue(entry.TryGetProperty("fundamentals", out var fundamentals),
+                    $"{id}: the served descriptor publishes no fundamentals claim, so a caller " +
+                    "reading this endpoint cannot decide availability from it");
+                Assert.AreEqual(JsonValueKind.Object, fundamentals.ValueKind,
+                    $"{id}: fundamentals must be the engine's measured object, not a scalar");
+
+                Assert.IsTrue(fundamentals.TryGetProperty("complete", out var complete)
+                              && complete.ValueKind == JsonValueKind.True,
+                    $"{id}: served complete=false while the engine's own report says otherwise");
+
+                //  The claim must be the ENGINE'S, not a value this file could invent.  Ask the same
+                //  member the descriptor projects and compare element by element.
+                var report = global::BridgeBidding.Cappelletti.FundamentalsReport(id);
+                Assert.AreEqual(report.complete, true, $"{id}: the engine itself does not certify this");
+                CollectionAssert.AreEqual(
+                    report.modelled.ToList(),
+                    fundamentals.GetProperty("modelled").EnumerateArray().Select(m => m.GetString()).ToList(),
+                    $"{id}: served modelled list is not the engine's measured list");
+                CollectionAssert.AreEqual(
+                    report.scopeExclusions.ToList(),
+                    fundamentals.GetProperty("scopeExclusions").EnumerateArray().Select(s => s.GetString()).ToList(),
+                    $"{id}: served scope exclusions are not the engine's");
+                Assert.AreEqual(0, fundamentals.GetProperty("unmodelled").GetArrayLength(),
+                    $"{id}: complete:true with unmodelled rows is a self-contradicting claim");
+                Assert.AreEqual(global::BridgeBidding.Cappelletti.ReachablePositions.Length,
+                    fundamentals.GetProperty("reachablePositionCount").GetInt32(),
+                    $"{id}: served table size is not the size the claim was measured over");
+                StringAssert.Contains(fundamentals.GetProperty("measuredBy").GetString(),
+                    "Cappelletti.FundamentalsReport",
+                    $"{id}: the claim must say where it was measured, so a reader can verify it");
+
+                //  And the claim must not be smuggled in through `support`, which answers a
+                //  different question and stays partial while legitimate exclusions exist.
+                Assert.AreEqual("partial", entry.GetProperty("support").GetString(),
+                    $"{id}: support is derived from the gap list and must not be inflated to match fundamentals");
+            }
+
+            //  A SYSTEM is not a convention: the engine makes no per-position claim for one, and
+            //  publishing `false` there would be inventing a statement the engine never makes.
+            foreach (var system in doc.RootElement.GetProperty("systems").EnumerateArray())
+            {
+                Assert.IsTrue(!system.TryGetProperty("fundamentals", out var f) || f.ValueKind == JsonValueKind.Null,
+                    $"{system.GetProperty("id").GetString()}: a system must carry no fundamentals claim");
+            }
+        }
+
+        [TestMethod]
         public async Task AnythingPartiallySupportedIsNotSelectable()
         {
             //  The product-level rule: a coach UI driven by this endpoint cannot offer a treatment the

@@ -111,12 +111,21 @@ namespace BridgeMindPlay.Api
                     "The configuration is symmetric: one system and one Cappelletti variant for both " +
                     "partnerships. The play request carries no dealer field, so a call cannot be " +
                     "attributed to a partnership reliably and an asymmetric configuration is refused " +
-                    "rather than guessed. POST /suggest-bid keeps full per-side support.",
+                    "rather than guessed - including a biddingConfig that reuses the per-side " +
+                    "vocabulary of POST /suggest-bid (systemNS/systemEW/conventionsNS/conventionsEW), " +
+                    "which is collapsed when the two sides agree and answered with a 400 naming both " +
+                    "values when they do not. POST /suggest-bid keeps full per-side support.",
                     "precisionVariant is reserved. This build implements exactly one Precision " +
                     "structure (BridgeMind Precision Club v1); a non-blank value is a 400.",
-                    "Cappelletti is interpreted only over an opponent's 1NT OPENING by an unpassed " +
-                    "hand. Over a 1NT overcall, over 2NT or a strong club, or after any interference " +
-                    "other than a pass, the call is read naturally or left unset.",
+                    "Cappelletti is interpreted only where the authoritative BridgeMind-Bidding " +
+                    "engine says the trigger is live - BridgeBidding.Cappelletti.AppliesAt is asked, " +
+                    "not restated, so the scope published here always follows the pinned engine. At " +
+                    "the current pin that is an unpassed hand's first call over an opponent's 1NT " +
+                    "OPENING while 1NT is still the contract and it has not been doubled. Over a 1NT " +
+                    "overcall, over 2NT or a strong club, on a passed hand, and after any opponent " +
+                    "call other than a pass over our Cappelletti bid (including a double or a " +
+                    "redouble), the position falls through to the same generic ladder the engine " +
+                    "falls through to, so no Cappelletti-specific promise is invented.",
                     "Card-play interpretation does not depend on any concealed hand. It consumes only " +
                     "seat numbers and bid integers, so no inference can be drawn from a card the seat " +
                     "cannot legally see.",

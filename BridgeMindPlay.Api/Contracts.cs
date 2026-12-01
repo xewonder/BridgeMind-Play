@@ -103,6 +103,44 @@ namespace BridgeMindPlay.Api
         /// </summary>
         [JsonPropertyName("precisionVariant")]
         public string? PrecisionVariant { get; set; }
+
+        //  ── the PER-SIDE vocabulary, accepted only so that a mismatch can be REPORTED ──────────
+        //
+        //  POST /suggest-bid takes the configuration per partnership (bidSystemNS / bidSystemEW /
+        //  conventionsNS / conventionsEW) because that endpoint knows the dealer.  The play request
+        //  does NOT: BridgeBot.FindDealerSeat infers the dealer from per-seat call counts, which
+        //  yields the declarer for a three-pass-closed auction, so a call cannot be attributed to a
+        //  partnership reliably and one agreement for all four seats is all this endpoint can honour.
+        //
+        //  These four members exist so a caller that reuses the bid-wire vocabulary on the play wire
+        //  is ANSWERED rather than silently downgraded to unconfigured.  Before they were declared,
+        //  System.Text.Json dropped them and the request was answered as if nothing had been
+        //  configured - a mismatch reported to nobody.  The rule is in
+        //  RequestBuilder.CollapsePerSideConfiguration:
+        //
+        //    * both sides present and equal            -> that value is used, symmetrically;
+        //    * both sides present and different        -> 400, naming both values;
+        //    * one side present without the other      -> 400, naming the axis;
+        //    * contradicting the symmetric member too  -> 400, naming both.
+        //
+        //  Asymmetric support is deliberately NOT implemented here.  Absent members leave every
+        //  existing caller on exactly today's behaviour.
+
+        /// <summary>Per-side system for NS.  Must equal <see cref="SystemEW"/>; see the note above.</summary>
+        [JsonPropertyName("systemNS")]
+        public string? SystemNS { get; set; }
+
+        /// <summary>Per-side system for EW.  Must equal <see cref="SystemNS"/>; see the note above.</summary>
+        [JsonPropertyName("systemEW")]
+        public string? SystemEW { get; set; }
+
+        /// <summary>Per-side conventions for NS.  Must equal <see cref="ConventionsEW"/>; see the note above.</summary>
+        [JsonPropertyName("conventionsNS")]
+        public List<string>? ConventionsNS { get; set; }
+
+        /// <summary>Per-side conventions for EW.  Must equal <see cref="ConventionsNS"/>; see the note above.</summary>
+        [JsonPropertyName("conventionsEW")]
+        public List<string>? ConventionsEW { get; set; }
     }
 
     public sealed class CardRequest

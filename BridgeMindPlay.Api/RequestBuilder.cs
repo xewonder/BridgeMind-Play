@@ -199,18 +199,152 @@ namespace BridgeMindPlay.Api
                 return Trickster.Bots.BridgeBiddingConfiguration.Unconfigured;
             }
 
+            //  One agreement governs all four seats.  A caller that sends the per-side vocabulary the
+            //  bid wire uses is ANSWERED here - collapsed when the two sides agree, refused when they
+            //  do not - rather than having those members silently dropped by the deserialiser.
+            if (!TryCollapsePerSideConfiguration(config, out var system, out var conventionList, out error))
+                return Trickster.Bots.BridgeBiddingConfiguration.Unconfigured;
+
             //  An empty list and an absent list mean the same thing: no optional conventions.  Joining
             //  with "," matches the separator ConventionSet.Parse splits on.
-            var conventions = config.Conventions is null || config.Conventions.Count == 0
+            var conventions = conventionList is null || conventionList.Count == 0
                 ? null
-                : string.Join(",", config.Conventions);
+                : string.Join(",", conventionList);
 
             var resolved = Trickster.Bots.BridgeBiddingConfiguration.Resolve(
-                config.System, conventions, config.CappellettiVariant, config.PrecisionVariant, out var resolveError);
+                system, conventions, config.CappellettiVariant, config.PrecisionVariant, out var resolveError);
 
             error = resolveError is null ? null : $"biddingConfig: {resolveError}";
             return resolved ?? Trickster.Bots.BridgeBiddingConfiguration.Unconfigured;
         }
+
+        /// <summary>
+        /// Collapses the optional per-side members onto the single symmetric agreement this endpoint
+        /// can honour, or reports why it cannot.
+        ///
+        /// WHY THIS EXISTS.  The play request carries no dealer field, so a call cannot be attributed
+        /// to a partnership and an asymmetric configuration cannot be applied.  Declaring the members
+        /// and refusing a disagreement is the difference between REPORTING a mismatch and silently
+        /// assuming there is none: before they were declared, <c>conventionsNS: ["Cappelletti"]</c>
+        /// with <c>conventionsEW: ["ModifiedCappelletti"]</c> was dropped by the deserialiser and the
+        /// request was answered as unconfigured, telling nobody.
+        ///
+        /// Equality is compared on the raw tokens (trimmed, case-insensitive) rather than on
+        /// canonicalised ones on purpose: token validation stays in exactly one place,
+        /// <see cref="Trickster.Bots.BridgeBiddingConfiguration.Resolve"/>, so this cannot accept a
+        /// token the authoritative library refuses or refuse one it accepts.
+        /// </summary>
+        private static bool TryCollapsePerSideConfiguration(
+            BiddingConfigRequest config,
+            out string? system,
+            out List<string>? conventions,
+            out string? error)
+        {
+            error = null;
+
+            if (!TryCollapseText("system", config.SystemNS, config.SystemEW, config.System, out system, out error))
+            {
+                conventions = null;
+                return false;
+            }
+
+            if (!TryCollapseList("conventions", config.ConventionsNS, config.ConventionsEW, config.Conventions,
+                    out conventions, out error))
+                return false;
+
+            return true;
+        }
+
+        private static bool TryCollapseText(
+            string axis, string? ns, string? ew, string? symmetric, out string? value, out string? error)
+        {
+            error = null;
+            value = symmetric;
+
+            var hasNs = !string.IsNullOrWhiteSpace(ns);
+            var hasEw = !string.IsNullOrWhiteSpace(ew);
+            if (!hasNs && !hasEw)
+                return true;
+
+            if (hasNs != hasEw)
+            {
+                error = AsymmetricMessage(axis, hasNs ? $"{axis}NS" : null, hasNs ? null : $"{axis}EW");
+                return false;
+            }
+
+            if (!string.Equals(ns!.Trim(), ew!.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                error = MismatchMessage(axis, ns, ew);
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(symmetric)
+                && !string.Equals(symmetric.Trim(), ns.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                error = ContradictionMessage(axis, ns, symmetric);
+                return false;
+            }
+
+            value = ns;
+            return true;
+        }
+
+        private static bool TryCollapseList(
+            string axis, List<string>? ns, List<string>? ew, List<string>? symmetric,
+            out List<string>? value, out string? error)
+        {
+            error = null;
+            value = symmetric;
+
+            if (ns is null && ew is null)
+                return true;
+
+            if ((ns is null) != (ew is null))
+            {
+                error = AsymmetricMessage(axis, ns is not null ? $"{axis}NS" : null, ns is not null ? null : $"{axis}EW");
+                return false;
+            }
+
+            if (!SameTokens(ns!, ew!))
+            {
+                error = MismatchMessage(axis, Join(ns), Join(ew));
+                return false;
+            }
+
+            if (symmetric is not null && !SameTokens(symmetric, ns!))
+            {
+                error = ContradictionMessage(axis, Join(ns), Join(symmetric));
+                return false;
+            }
+
+            value = ns;
+            return true;
+        }
+
+        private static bool SameTokens(List<string> a, List<string> b) =>
+            a.Count == b.Count
+            && a.Select(t => t?.Trim() ?? string.Empty).OrderBy(t => t, StringComparer.OrdinalIgnoreCase)
+                .SequenceEqual(b.Select(t => t?.Trim() ?? string.Empty).OrderBy(t => t, StringComparer.OrdinalIgnoreCase),
+                    StringComparer.OrdinalIgnoreCase);
+
+        private static string? Join(List<string>? tokens) =>
+            tokens is null || tokens.Count == 0 ? null : string.Join(",", tokens);
+
+        private static string AsymmetricMessage(string axis, string? present, string? missing) =>
+            $"biddingConfig: the play request honours ONE agreement for all four seats, so {axis}NS and " +
+            $"{axis}EW must both be present. {present} was sent without {missing}. Send '{axis}' instead.";
+
+        private static string MismatchMessage(string axis, string? ns, string? ew) =>
+            $"biddingConfig: the play request honours ONE agreement for all four seats, but {axis}NS " +
+            $"({Quote(ns)}) and {axis}EW ({Quote(ew)}) disagree. This endpoint cannot apply a different " +
+            $"agreement to each partnership because the play request carries no dealer field. " +
+            $"Send '{axis}' instead, or use POST /suggest-bid, which is per-side.";
+
+        private static string ContradictionMessage(string axis, string? perSide, string? symmetric) =>
+            $"biddingConfig: {axis}NS/{axis}EW ({Quote(perSide)}) contradict '{axis}' ({Quote(symmetric)}). " +
+            "Send one agreement, not two spellings of two different ones.";
+
+        private static string Quote(string? value) => value is null ? "absent" : $"'{value}'";
 
         //  known-good bid integers come from existing Trickster/BridgeBid source; no bidding arithmetic is invented here
         private static bool IsValidBid(int bid)

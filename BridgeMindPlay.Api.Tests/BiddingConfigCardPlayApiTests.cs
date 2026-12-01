@@ -408,5 +408,275 @@ namespace BridgeMindPlay.Api.Tests
                     $"suggested {rank} of {Name(suit)} is not among the {legal.Count} legal cards sent");
             }
         }
+
+        //  ── fixture 4: the trigger scope the authoritative engine publishes ──────────────────────
+        //
+        //  Same four situations as TestBots/Bridge/TestBiddingInterpretationCardPlay.cs, driven over a
+        //  real loopback socket through the production serialiser, validator, RequestBuilder and
+        //  BridgeBot.  A configuration that is only honoured in-process, or only when the request is
+        //  built by hand, fails here and nowhere else.
+
+        private const int Double = 402;
+        private const int Redouble = 403;
+
+        /// <summary>3 spades, 3 hearts, 4 diamonds, 3 small clubs.</summary>
+        private const string ScopeHand = "8S5S2S8H5H3HKD7D4D2D9C6C3C";
+
+        /// <summary>3 small spades, 3 small hearts, FIVE diamonds, 2 clubs - a spade or heart lead can
+        /// only come from a promise partner made, never from this hand's own length.</summary>
+        private const string RelayHand = "8S5S2SKH9H4HAD9D6D3D2D7C5C";
+
+        private static Dictionary<string, object?> Capp(string token) =>
+            new() { ["conventions"] = new[] { token } };
+
+        //  A. PASSED HAND.  dealer West: P - 1NT - P - P - 2C - 3NT - P - P - P.
+        private static readonly int[] PassedHandAuction =
+            { Pass, Declare(1, 'N'), Pass, Pass, Declare(2, 'C'), Declare(3, 'N'), Pass, Pass, Pass };
+
+        //  The minimal pair: identical except that West did not pass first.
+        private static readonly int[] BalancingAuction =
+            { Declare(1, 'N'), Pass, Pass, Declare(2, 'C'), Declare(3, 'N'), Pass, Pass, Pass };
+
+        [TestMethod]
+        public async Task APassedHandTwoClubsOverHttpStaysNaturalWhileTheSameCallByAnUnpassedHandDoesNot()
+        {
+            var passedHand = await Suggest(WithConfig(
+                LeadRequest(3, PassedHandAuction, Declare(3, 'N'), 0, 1, ScopeHand), Capp("Cappelletti")));
+            var passedHandUnconfigured = await Suggest(
+                LeadRequest(3, PassedHandAuction, Declare(3, 'N'), 0, 1, ScopeHand));
+
+            Assert.AreEqual(1, passedHand.suit,
+                $"a passed-hand 2C is outside the published trigger, so it stays a natural club overcall " +
+                $"and clubs are partner's suit; got {Name(passedHand.suit)}");
+            Assert.AreEqual(passedHandUnconfigured.suit, passedHand.suit,
+                "configuring Cappelletti must change nothing in a position the agreement does not cover");
+            Assert.AreEqual(passedHandUnconfigured.rank, passedHand.rank);
+
+            //  The minimal pair: same hand, same 2C, same contract, same leader - only the first pass
+            //  differs, and the lead must move with it.
+            var balancing = await Suggest(WithConfig(
+                LeadRequest(0, BalancingAuction, Declare(3, 'N'), 0, 1, ScopeHand), Capp("Cappelletti")));
+            var balancingUnconfigured = await Suggest(
+                LeadRequest(0, BalancingAuction, Declare(3, 'N'), 0, 1, ScopeHand));
+
+            Assert.AreEqual(1, balancingUnconfigured.suit, "unconfigured, the same 2C is natural clubs");
+            Assert.AreNotEqual(1, balancing.suit,
+                $"an unpassed hand's 2C IS Cappelletti and names no denomination, so clubs must not be " +
+                $"read as partner's suit; got {Name(balancing.suit)}");
+        }
+
+        //  B. INTERFERENCE.  dealer North: 1NT - 2C - X - P - 3NT - P - P - P.
+        private static readonly int[] InterferenceAuction =
+            { Declare(1, 'N'), Declare(2, 'C'), Double, Pass, Declare(3, 'N'), Pass, Pass, Pass };
+
+        [TestMethod]
+        public async Task InterferenceOverOurCappellettiBidOverHttpStopsTheSixClubAdvanceBeingClaimed()
+        {
+            var contested = await Suggest(WithConfig(
+                LeadRequest(0, InterferenceAuction, Declare(3, 'N'), 0, 1, ScopeHand), Capp("Cappelletti")));
+
+            Assert.AreNotEqual(1, contested.suit,
+                $"a pass over a double of our 2C is not the uncontested '6+ clubs' advance, so clubs must " +
+                $"not be identified as partner's suit; got {Name(contested.suit)}");
+            Assert.AreEqual(2, contested.suit,
+                $"with no partner suit claimed the engine leads from East's own longest suit; got {Name(contested.suit)}");
+        }
+
+        //  C. REDOUBLED 1NT.  dealer North: 1NT - X - XX - 2C - 3NT - P - P - P.
+        private static readonly int[] RedoubledAuction =
+            { Declare(1, 'N'), Double, Redouble, Declare(2, 'C'), Declare(3, 'N'), Pass, Pass, Pass };
+
+        [TestMethod]
+        public async Task ARunOutOverARedoubledOneNotrumpOverHttpIsNotTheWeakClubRunOut()
+        {
+            var contested = await Suggest(WithConfig(
+                LeadRequest(0, RedoubledAuction, Declare(3, 'N'), 0, 1, ScopeHand), Capp("Cappelletti")));
+
+            Assert.AreNotEqual(1, contested.suit,
+                $"2C over a redouble of their 1NT is outside the published agreement, so it must not be " +
+                $"read as the weak club run-out; got {Name(contested.suit)}");
+            Assert.AreEqual(2, contested.suit,
+                $"with no partner suit claimed the engine leads from East's own longest suit; got {Name(contested.suit)}");
+        }
+
+        //  D & E. MODIFIED dispatches on ROLE, not on the denomination bid.
+        //  dealer North: 1NT - 2D - P - 2H - P - P - 3NT - P - P - P, declarer South, West leads.
+        private static readonly int[] RelayPassedAuction =
+            { Declare(1, 'N'), Declare(2, 'D'), Pass, Declare(2, 'H'), Pass, Pass, Declare(3, 'N'), Pass, Pass, Pass };
+
+        private static readonly int[] RelayAnsweredAuction =
+            { Declare(1, 'N'), Declare(2, 'D'), Pass, Declare(2, 'H'), Pass, Declare(2, 'S'), Declare(3, 'N'), Pass, Pass, Pass };
+
+        [TestMethod]
+        public async Task PassingTheModifiedRelayShowsHeartsOverHttpAndThatIsTheSuitLed()
+        {
+            Dictionary<string, object?> Request(object? config) => WithConfig(
+                LeadRequest(0, RelayPassedAuction, Declare(3, 'N'), 2, 3, RelayHand), config);
+
+            var modified = await Suggest(Request(Capp("ModifiedCappelletti")));
+            var standard = await Suggest(Request(Capp("Cappelletti")));
+            var natural = await Suggest(Request(null));
+
+            Assert.AreEqual(4, modified.suit,
+                $"under Modified the relay is 2H and passing it shows six hearts; got {Name(modified.suit)}");
+            Assert.AreNotEqual(2, modified.suit,
+                "the 2D the overcall was bid in must not leak a diamond promise into partner-suit identification");
+            Assert.AreEqual(2, natural.suit, "unconfigured, the same 2D is a natural diamond overcall");
+            Assert.AreNotEqual(modified.suit, standard.suit,
+                $"under standard Cappelletti 2D shows both majors, so the same auction must not produce the " +
+                $"modified treatment's heart lead; got {Name(standard.suit)}");
+        }
+
+        [TestMethod]
+        public async Task AModifiedOneSuitedTwoDiamondsAnsweredWithTwoSpadesLeaksNoDiamondPromiseOverHttp()
+        {
+            Dictionary<string, object?> Request(object? config) => WithConfig(
+                LeadRequest(0, RelayAnsweredAuction, Declare(3, 'N'), 2, 3, RelayHand), config);
+
+            var modified = await Suggest(Request(Capp("ModifiedCappelletti")));
+            var natural = await Suggest(Request(null));
+
+            Assert.AreEqual(3, modified.suit,
+                $"partner named spades in answer to the relay and West holds three small spades against five " +
+                $"diamonds, so a spade lead can only come from partner's promise; got {Name(modified.suit)}");
+            Assert.AreEqual(2, natural.suit, "unconfigured, the same 2D is natural and diamonds are partner's suit");
+        }
+
+        //  F. OUT OF SCOPE.  dealer South: 1C - P - P - 2D - 3NT - P - P - P.
+        private static readonly int[] StrongClubAuction =
+            { Declare(1, 'C'), Pass, Pass, Declare(2, 'D'), Declare(3, 'N'), Pass, Pass, Pass };
+
+        [TestMethod]
+        public async Task AStrongClubAuctionOverHttpIsNeverInterpretedAsCappelletti()
+        {
+            Dictionary<string, object?> Request(object? config) => WithConfig(
+                LeadRequest(2, StrongClubAuction, Declare(3, 'N'), 2, 3, ScopeHand), config);
+
+            var unconfigured = await Suggest(Request(null));
+            var standard = await Suggest(Request(Capp("Cappelletti")));
+            var modified = await Suggest(Request(Capp("ModifiedCappelletti")));
+
+            Assert.AreEqual(2, unconfigured.suit,
+                $"2D over a 1C opening is natural, so diamonds are partner's suit; got {Name(unconfigured.suit)}");
+            Assert.AreEqual(unconfigured.suit, standard.suit, "configuring Cappelletti must change nothing here");
+            Assert.AreEqual(unconfigured.rank, standard.rank);
+            Assert.AreEqual(unconfigured.suit, modified.suit, "nor may configuring Modified Cappelletti");
+            Assert.AreEqual(unconfigured.rank, modified.rank);
+        }
+
+        //  ── one agreement for all four seats: a mismatch is REPORTED, never silently assumed ─────
+
+        private static async Task<(int status, string body)> PostRaw(Dictionary<string, object?> request)
+        {
+            var content = new StringContent(JsonSerializer.Serialize(request), Encoding.UTF8, "application/json");
+            content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+            var response = await _client.PostAsync("/suggest-card", content);
+            return ((int)response.StatusCode, await response.Content.ReadAsStringAsync());
+        }
+
+        [TestMethod]
+        public async Task ASymmetricPerSideConfigurationIsCollapsedOntoTheOneAgreementThisEndpointCanHonour()
+        {
+            var baseline = await Suggest(WithConfig(
+                LeadRequest(0, BalancingAuction, Declare(3, 'N'), 0, 1, ScopeHand), Capp("Cappelletti")));
+
+            //  The bid-wire vocabulary, sent symmetrically on the play wire: same answer, not a 400.
+            var perSide = await Suggest(WithConfig(
+                LeadRequest(0, BalancingAuction, Declare(3, 'N'), 0, 1, ScopeHand),
+                new Dictionary<string, object?>
+                {
+                    ["conventionsNS"] = new[] { "Cappelletti" },
+                    ["conventionsEW"] = new[] { "Cappelletti" },
+                }));
+
+            Assert.AreEqual(baseline.suit, perSide.suit);
+            Assert.AreEqual(baseline.rank, perSide.rank);
+        }
+
+        [TestMethod]
+        public async Task AnAsymmetricPartnershipAgreementIs400AndNamesBothSidesRatherThanBeingDropped()
+        {
+            var (status, body) = await PostRaw(WithConfig(
+                LeadRequest(0, BalancingAuction, Declare(3, 'N'), 0, 1, ScopeHand),
+                new Dictionary<string, object?>
+                {
+                    ["conventionsNS"] = new[] { "Cappelletti" },
+                    ["conventionsEW"] = new[] { "ModifiedCappelletti" },
+                }));
+
+            Assert.AreEqual(400, status,
+                $"two partnerships cannot play two different treatments of the same calls, and the play " +
+                $"request cannot tell them apart; got {status}: {body}");
+            StringAssert.Contains(body, "conventionsNS");
+            StringAssert.Contains(body, "conventionsEW");
+            StringAssert.Contains(body, "Cappelletti");
+            StringAssert.Contains(body, "ModifiedCappelletti");
+
+            using var doc = JsonDocument.Parse(body);
+            Assert.AreEqual(1, doc.RootElement.EnumerateObject().Count(),
+                "the 400 must carry only the documented 'error' member");
+            Assert.IsFalse(body.Contains("Stack") || body.Contains("Exception"),
+                "the 400 must not leak internals");
+        }
+
+        [TestMethod]
+        public async Task OneSidedAndSelfContradictoryConfigurationsAre400NotSilentlyDowngraded()
+        {
+            Dictionary<string, object?> With(object? config) => WithConfig(
+                LeadRequest(0, BalancingAuction, Declare(3, 'N'), 0, 1, ScopeHand), config);
+
+            //  One side only: this endpoint honours one agreement for all four seats, so half an
+            //  asymmetric configuration is a request it cannot answer, not one it may guess at.
+            var (oneSided, oneSidedBody) = await PostRaw(With(new Dictionary<string, object?>
+            {
+                ["conventionsNS"] = new[] { "Cappelletti" },
+            }));
+            Assert.AreEqual(400, oneSided, oneSidedBody);
+            StringAssert.Contains(oneSidedBody, "conventionsEW");
+
+            //  Per-side and symmetric members disagreeing: two spellings of two different agreements.
+            var (contradiction, contradictionBody) = await PostRaw(With(new Dictionary<string, object?>
+            {
+                ["conventions"] = new[] { "Cappelletti" },
+                ["conventionsNS"] = new[] { "ModifiedCappelletti" },
+                ["conventionsEW"] = new[] { "ModifiedCappelletti" },
+            }));
+            Assert.AreEqual(400, contradiction, contradictionBody);
+
+            //  The same rule on the system axis.
+            var (systemMismatch, systemBody) = await PostRaw(With(new Dictionary<string, object?>
+            {
+                ["systemNS"] = "PrecisionClub",
+                ["systemEW"] = "TwoOverOneGameForce",
+            }));
+            Assert.AreEqual(400, systemMismatch, systemBody);
+            StringAssert.Contains(systemBody, "PrecisionClub");
+            StringAssert.Contains(systemBody, "TwoOverOneGameForce");
+
+            //  And a symmetric per-side system still works, and still validates its token.
+            var symmetric = await Suggest(With(new Dictionary<string, object?>
+            {
+                ["systemNS"] = "PrecisionClub",
+                ["systemEW"] = "PrecisionClub",
+            }));
+            var bySystem = await Suggest(With(new Dictionary<string, object?> { ["system"] = "PrecisionClub" }));
+            Assert.AreEqual(bySystem.suit, symmetric.suit);
+            Assert.AreEqual(bySystem.rank, symmetric.rank);
+        }
+
+        [TestMethod]
+        public async Task OmittingThePerSideMembersEntirelyKeepsEveryExistingCallerOnTodaysBehaviour()
+        {
+            //  Backward compatibility, stated as a measurement: the requests the deployed frontend
+            //  sends today carry none of the four new members, so their answers cannot move.
+            var withoutConfig = await Suggest(LeadRequest(0, CappellettiAuction, Declare(3, 'N'), 0, 1, CappellettiEastHand));
+            Assert.AreEqual(2, withoutConfig.suit,
+                $"an unconfigured 2D overcall is natural; got {Name(withoutConfig.suit)}");
+
+            var withOnlySymmetric = await Suggest(WithConfig(
+                LeadRequest(0, CappellettiAuction, Declare(3, 'N'), 0, 1, CappellettiEastHand), Capp("Cappelletti")));
+            Assert.IsTrue(withOnlySymmetric.suit is 3 or 4,
+                $"the symmetric member alone must still select the treatment; got {Name(withOnlySymmetric.suit)}");
+        }
     }
 }

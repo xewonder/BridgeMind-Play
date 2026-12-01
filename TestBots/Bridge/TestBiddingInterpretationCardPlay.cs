@@ -385,5 +385,276 @@ namespace TestBots.Bridge
             Assert.IsFalse(bot.CanSeeHand(players, actor, dummy),
                 "a defender must not see an untabled dummy hand");
         }
+
+        //  ── Package B: the trigger scope the authoritative engine publishes ──────────────────────
+        //
+        //  Everything below is measured at the layer that CHOOSES A CARD, through the public
+        //  SuggestNextCard entry point - the same one POST /suggest-card answers with.
+        //
+        //  The three situations the bidding side is completing (a passed hand, interference over our
+        //  Cappelletti bid, and a doubled or redoubled 1NT) are, at the coordinated pin, published
+        //  GAPS in BiddingIdentifiers.UnsupportedContinuationsForConvention.  Play must read those
+        //  positions the way the engine reads them - through the generic ladder - and must NOT
+        //  publish a Cappelletti-specific promise the partnership never agreed.  Out-of-scope
+        //  positions (a strong-club opening, a 1NT overcall, a 2NT opening) must likewise be
+        //  interpreted by whatever agreement genuinely applies, never as Cappelletti.
+        //
+        //  Each gap arm FIRST asserts the gap is still published.  When the bidding side closes one,
+        //  that assertion reddens with a message naming this arm, so a stale expectation cannot keep
+        //  passing quietly after the agreement underneath it has changed.
+
+        /// <summary>3 spades, 3 hearts, 4 diamonds, 3 small clubs. Clubs are the shortest minor.</summary>
+        private const string ScopeHand = "8S5S2S8H5H3HKD7D4D2D9C6C3C";
+
+        /// <summary>3 small spades, 3 small hearts, FIVE diamonds, 2 clubs - so a spade or heart lead
+        /// can only come from a promise partner made, never from this hand's own length.</summary>
+        private const string RelayHand = "8S5S2SKH9H4HAD9D6D3D2D7C5C";
+
+        private const string GapCappelletti = BridgeBidding.BiddingIdentifiers.Cappelletti;
+
+        private static CappellettiScopeAnswer ScopeOf(int[] prefix, BridgeBiddingConfiguration config)
+        {
+            return CappellettiScope.Ask(prefix, prefix.Length, new BridgeBotOptions(new BridgeOptions(), config));
+        }
+
+        /// <summary>
+        /// Fails with an actionable message when the authoritative engine no longer publishes the gap
+        /// this arm's expectation depends on.
+        /// </summary>
+        private static void RequirePublishedGap(string convention, string fragment, string arm)
+        {
+            var gaps = BridgeBidding.BiddingIdentifiers.UnsupportedContinuationsForConvention(convention);
+            Assert.IsTrue(gaps.Any(g => g.Contains(fragment)),
+                $"{arm}: BridgeMind-Bidding no longer publishes the gap '{fragment}' for {convention}. " +
+                "This arm asserts the conservative fall-through that gap requires, so its expectation " +
+                "must now be re-read against the completed agreement rather than left to pass stale.");
+        }
+
+        //  A. PASSED HAND ─────────────────────────────────────────────────────────────────────────
+        //
+        //  dealer West.  P - 1NT - P - P - 2C - 3NT - P - P - P, so North declares 3NT and East leads.
+        //  West passed before overcalling, which is exactly the position the published gap names.
+        //  The ONLY difference from BalancingAuction below is that first pass, so the two form a
+        //  minimal pair: same hand, same 2C, same contract, same leader.
+
+        private static readonly int[] PassedHandAuction =
+            { Pass, NT(1), Pass, Pass, Bid(2, Suit.Clubs), NT(3), Pass, Pass, Pass };
+
+        private static readonly int[] BalancingAuction =
+            { NT(1), Pass, Pass, Bid(2, Suit.Clubs), NT(3), Pass, Pass, Pass };
+
+        [TestMethod]
+        public void APassedHandTwoClubsStaysOnTheNaturalLadderAndLeadsPartnersClubSuit()
+        {
+            var config = Config(null, "Cappelletti");
+            RequirePublishedGap(GapCappelletti, "passed hand", nameof(APassedHandTwoClubsStaysOnTheNaturalLadderAndLeadsPartnersClubSuit));
+
+            Assert.AreEqual(CappellettiScopeAnswer.DoesNotApply,
+                ScopeOf(new[] { Pass, NT(1), Pass, Pass }, config),
+                "the seat about to bid 2C has already passed, so the authoritative trigger is not live for it");
+
+            var card = OpeningLead(3, PassedHandAuction, NT(3), 0, 1, ScopeHand, config);
+
+            Assert.AreEqual(Suit.Clubs, card.suit,
+                $"a passed-hand 2C is a natural club overcall, so clubs are partner's suit; got {card.StdNotation}");
+        }
+
+        [TestMethod]
+        public void TheIdenticalTwoClubsByAnUnpassedHandIsCappellettiAndLeadsAwayFromClubs()
+        {
+            //  THE MINIMAL PAIR.  Same hand, same 2C, same 3NT contract, same leader - the only
+            //  difference is that West did not pass first.  That single pass is what moves the
+            //  position in and out of the agreement, and the lead must move with it.
+            var config = Config(null, "Cappelletti");
+
+            Assert.AreEqual(CappellettiScopeAnswer.Applies,
+                ScopeOf(new[] { NT(1), Pass, Pass }, config),
+                "the balancing seat has not called yet, so the trigger is live for it");
+
+            var configured = OpeningLead(0, BalancingAuction, NT(3), 0, 1, ScopeHand, config);
+            var natural = OpeningLead(0, BalancingAuction, NT(3), 0, 1, ScopeHand, Config());
+
+            Assert.AreEqual(Suit.Clubs, natural.suit,
+                $"unconfigured, 2C is a natural club overcall and partner's suit; got {natural.StdNotation}");
+            Assert.AreNotEqual(Suit.Clubs, configured.suit,
+                $"standard Cappelletti 2C is the one-suited bid and names no denomination, so clubs must " +
+                $"not be read as partner's suit; got {configured.StdNotation}");
+        }
+
+        //  B. INTERFERENCE OVER OUR CAPPELLETTI BID ───────────────────────────────────────────────
+        //
+        //  dealer North.  1NT - 2C - X - P - 3NT - P - P - P.  West's pass comes over a double of our
+        //  2C.  Uncontested, that pass shows six cards in the denomination partner bid; over the
+        //  double the engine hands the position to the generic competitive ladder, so Play must not
+        //  publish the six-club promise either.
+
+        private static readonly int[] InterferenceAuction =
+            { NT(1), Bid(2, Suit.Clubs), BridgeBid.Double, Pass, NT(3), Pass, Pass, Pass };
+
+        [TestMethod]
+        public void InterferenceOverOurCappellettiBidStopsTheUncontestedAdvanceFromBeingClaimed()
+        {
+            var config = Config(null, "Cappelletti");
+            RequirePublishedGap(GapCappelletti, "interference over our Cappelletti bid",
+                nameof(InterferenceOverOurCappellettiBidStopsTheUncontestedAdvanceFromBeingClaimed));
+
+            var card = OpeningLead(0, InterferenceAuction, NT(3), 0, 1, ScopeHand, config);
+
+            Assert.AreNotEqual(Suit.Clubs, card.suit,
+                $"a pass over a double of our 2C is not the uncontested 'six clubs' advance, so clubs must " +
+                $"not be identified as partner's suit; got {card.StdNotation}");
+            Assert.AreEqual(Suit.Diamonds, card.suit,
+                "with no partner suit claimed the engine leads from East's own longest suit");
+        }
+
+        //  C. DOUBLED / REDOUBLED 1NT ─────────────────────────────────────────────────────────────
+        //
+        //  dealer North.  1NT - X - XX - 2C - 3NT - P - P - P.  East's double is the Cappelletti
+        //  penalty double; South redoubles; West's 2C is the run-out the uncontested table describes
+        //  as "weak, 5+ clubs".  Over the redouble the engine falls through, so Play must too.
+
+        private static readonly int[] RedoubledAuction =
+            { NT(1), BridgeBid.Double, BridgeBid.Redouble, Bid(2, Suit.Clubs), NT(3), Pass, Pass, Pass };
+
+        [TestMethod]
+        public void ARunOutOverARedoubledOneNotrumpIsNotReadAsTheWeakClubRunOut()
+        {
+            var config = Config(null, "Cappelletti");
+            RequirePublishedGap(GapCappelletti, "doubled or redoubled",
+                nameof(ARunOutOverARedoubledOneNotrumpIsNotReadAsTheWeakClubRunOut));
+
+            var card = OpeningLead(0, RedoubledAuction, NT(3), 0, 1, ScopeHand, config);
+
+            Assert.AreNotEqual(Suit.Clubs, card.suit,
+                $"2C over a redouble of their 1NT is outside the published agreement, so it must not be " +
+                $"read as the weak club run-out; got {card.StdNotation}");
+            Assert.AreEqual(Suit.Diamonds, card.suit,
+                "with no partner suit claimed the engine leads from East's own longest suit");
+        }
+
+        //  D & E. MODIFIED CAPPELLETTI DISPATCHES ON ROLE, NOT ON THE DENOMINATION BID ────────────
+        //
+        //  dealer North.  1NT - 2D - P - 2H - P - P - 3NT - P - P - P: under MODIFIED, 2D is the
+        //  ONE-SUITED bid and 2H is the relay ask.  2H is above hearts, so there is no room to name
+        //  hearts and the overcaller PASSES the relay to show them.  South declares 3NT and West
+        //  leads, holding five diamonds and three small hearts - so a heart lead can only come from
+        //  partner's relay pass, and a diamond lead would be the 2D denomination leaking through.
+
+        private static readonly int[] RelayPassedAuction =
+            { NT(1), Bid(2, Suit.Diamonds), Pass, Bid(2, Suit.Hearts), Pass, Pass, NT(3), Pass, Pass, Pass };
+
+        private static readonly int[] RelayAnsweredAuction =
+            { NT(1), Bid(2, Suit.Diamonds), Pass, Bid(2, Suit.Hearts), Pass, Bid(2, Suit.Spades), NT(3), Pass, Pass, Pass };
+
+        [TestMethod]
+        public void PassingTheModifiedRelayShowsHeartsAndThatIsTheSuitTheEngineLeads()
+        {
+            var modified = OpeningLead(0, RelayPassedAuction, NT(3), 2, 3, RelayHand, Config(null, "ModifiedCappelletti"));
+            var standard = OpeningLead(0, RelayPassedAuction, NT(3), 2, 3, RelayHand, Config(null, "Cappelletti"));
+            var natural = OpeningLead(0, RelayPassedAuction, NT(3), 2, 3, RelayHand, Config());
+
+            Assert.AreEqual(Suit.Hearts, modified.suit,
+                $"under Modified the relay is 2H and passing it shows six hearts, so partner's suit is " +
+                $"hearts; got {modified.StdNotation}");
+            Assert.AreNotEqual(Suit.Diamonds, modified.suit,
+                "the 2D the overcall was BID IN is the one-suited bid and must not leak a diamond promise");
+
+            Assert.AreEqual(Suit.Diamonds, natural.suit,
+                $"unconfigured, the same 2D is a natural diamond overcall; got {natural.StdNotation}");
+            Assert.AreNotEqual(modified.StdNotation, standard.StdNotation,
+                "under standard Cappelletti 2D shows both majors, so the same auction must not produce " +
+                "the modified treatment's heart lead");
+        }
+
+        [TestMethod]
+        public void AModifiedOneSuitedTwoDiamondsAnsweredWithTwoSpadesLeaksNoDiamondPromise()
+        {
+            var modified = OpeningLead(0, RelayAnsweredAuction, NT(3), 2, 3, RelayHand, Config(null, "ModifiedCappelletti"));
+            var natural = OpeningLead(0, RelayAnsweredAuction, NT(3), 2, 3, RelayHand, Config());
+
+            Assert.AreEqual(Suit.Spades, modified.suit,
+                $"partner named spades in answer to the relay, and West holds only three small spades " +
+                $"against five diamonds - a spade lead can only come from partner's promise; got {modified.StdNotation}");
+            Assert.AreNotEqual(Suit.Diamonds, modified.suit,
+                "the 2D the overcall was bid in must not be read as a diamond promise under Modified");
+            Assert.AreEqual(Suit.Diamonds, natural.suit,
+                $"unconfigured, the same 2D is natural and diamonds are partner's suit; got {natural.StdNotation}");
+        }
+
+        //  F. OUT OF SCOPE: a strong-club auction ─────────────────────────────────────────────────
+        //
+        //  dealer South.  1C - P - P - 2D - 3NT - P - P - P.  The opening is a club, not 1NT, so
+        //  nothing here is Cappelletti whichever variant is configured.  West leads with three small
+        //  spades, three small hearts and four diamonds, so a wrongly claimed both-majors reading of
+        //  East's 2D would move the lead onto a major.
+
+        private static readonly int[] StrongClubAuction =
+            { Bid(1, Suit.Clubs), Pass, Pass, Bid(2, Suit.Diamonds), NT(3), Pass, Pass, Pass };
+
+        [TestMethod]
+        public void AStrongClubAuctionIsNeverInterpretedAsCappellettiAtTheCardLayer()
+        {
+            Assert.AreEqual(CappellettiScopeAnswer.DoesNotApply,
+                ScopeOf(new[] { Bid(1, Suit.Clubs), Pass, Pass }, Config(null, "Cappelletti")),
+                "only a 1NT opening is a trigger; a strong or natural club opening is not");
+
+            var configured = OpeningLead(2, StrongClubAuction, NT(3), 2, 3, ScopeHand, Config(null, "Cappelletti"));
+            var modified = OpeningLead(2, StrongClubAuction, NT(3), 2, 3, ScopeHand, Config(null, "ModifiedCappelletti"));
+            var unconfigured = OpeningLead(2, StrongClubAuction, NT(3), 2, 3, ScopeHand, Config());
+
+            Assert.AreEqual(Suit.Diamonds, configured.suit,
+                $"2D over a 1C opening is a natural diamond overcall, so diamonds are partner's suit; " +
+                $"got {configured.StdNotation}");
+            Assert.AreEqual(unconfigured.StdNotation, configured.StdNotation,
+                "configuring standard Cappelletti must change nothing in a strong-club auction");
+            Assert.AreEqual(unconfigured.StdNotation, modified.StdNotation,
+                "configuring Modified Cappelletti must change nothing in a strong-club auction either");
+        }
+
+        //  ── concealed-hand protection over every fixture above ───────────────────────────────────
+
+        [TestMethod]
+        public void NoneOfTheScopeOrRelayFixturesCanDependOnAConcealedHand()
+        {
+            //  The scope probe is handed NO deal at all, so this is a second, behavioural proof at the
+            //  layer that chooses a card: replace the three hands the leader cannot see with real,
+            //  different, parseable 13-card hands and rotate them.  The lead must not move.
+            const string handA = "ASJS2SKHQH3HKDQD4DKCQC5C3C";
+            const string handB = "2S3S4S2H3H4H2D3D4D2C3C4C5C";
+            const string handC = "KSQSJS2HAHQH2DADQD2CACKCQC";
+            foreach (var hand in new[] { handA, handB, handC })
+                Assert.AreEqual(13, new Hand(hand).Count, "the substituted hands must be real 13-card hands");
+
+            var fixtures = new (string name, int dealer, int[] auction, int contract, int declarer, int actor, string hand, BridgeBiddingConfiguration config)[]
+            {
+                ("passed hand", 3, PassedHandAuction, NT(3), 0, 1, ScopeHand, Config(null, "Cappelletti")),
+                ("balancing seat", 0, BalancingAuction, NT(3), 0, 1, ScopeHand, Config(null, "Cappelletti")),
+                ("interference", 0, InterferenceAuction, NT(3), 0, 1, ScopeHand, Config(null, "Cappelletti")),
+                ("redoubled 1NT", 0, RedoubledAuction, NT(3), 0, 1, ScopeHand, Config(null, "Cappelletti")),
+                ("modified relay passed", 0, RelayPassedAuction, NT(3), 2, 3, RelayHand, Config(null, "ModifiedCappelletti")),
+                ("modified relay answered", 0, RelayAnsweredAuction, NT(3), 2, 3, RelayHand, Config(null, "ModifiedCappelletti")),
+                ("strong club", 2, StrongClubAuction, NT(3), 2, 3, ScopeHand, Config(null, "Cappelletti")),
+            };
+
+            foreach (var f in fixtures)
+            {
+                var baseline = OpeningLead(f.dealer, f.auction, f.contract, f.declarer, f.actor, f.hand, f.config);
+                var perturbed = OpeningLead2(f, handA, handB, handC);
+                var rotated = OpeningLead2(f, handC, handA, handB);
+
+                Assert.AreEqual(baseline.StdNotation, perturbed.StdNotation,
+                    $"{f.name}: replacing the three concealed hands changed the lead");
+                Assert.AreEqual(baseline.StdNotation, rotated.StdNotation,
+                    $"{f.name}: rotating the three concealed hands changed the lead");
+            }
+        }
+
+        private static Card OpeningLead2(
+            (string name, int dealer, int[] auction, int contract, int declarer, int actor, string hand, BridgeBiddingConfiguration config) f,
+            string partnerHand, string dummyHand, string fourthHand)
+        {
+            return OpeningLead(f.dealer, f.auction, f.contract, f.declarer, f.actor, f.hand, f.config,
+                partnerHand, dummyHand, fourthHand);
+        }
     }
 }

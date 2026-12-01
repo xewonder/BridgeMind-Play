@@ -103,42 +103,72 @@ namespace TestBots.Bridge
         }
 
         //  ── 1. the trigger truth table ───────────────────────────────────────────────────────────
+        //
+        //  These arms hold NO inventory of rows.  They read each probed position straight out of the
+        //  export - dealer, auction, seat, expected answer - and ask Play the same question about the
+        //  same seat through CappellettiScope.AskForSeat.  A previous revision restated every row as
+        //  "the auction truncated to the point where the probed seat is next to call", which needed a
+        //  hand-kept dictionary of labels; when the bidding side added five rows that dictionary went
+        //  stale and both arms reddened on the LABEL rather than on any behaviour.  Restating is also
+        //  lossy: three of the published rows probe a seat that is not next to call, and truncating or
+        //  padding the auction to make it so changes which gate condition decides the answer.  Asking
+        //  about the named seat removes both the inventory and the paraphrase, so a row the export
+        //  adds is compared automatically instead of failing on an unknown name.
+
+        private static List<int> ParseAuction(string auctionText) =>
+            auctionText
+                .Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries)
+                .Select(ParseCall)
+                .ToList();
+
+        private static int SuitOrder(Suit s) => s switch
+        {
+            Suit.Clubs => 1,
+            Suit.Diamonds => 2,
+            Suit.Hearts => 3,
+            Suit.Spades => 4,
+            _ => 5, // notrump ranks above every suit
+        };
+
+        private static int CallRank(DeclareBid db) => db.level * 8 + SuitOrder(db.suit);
 
         /// <summary>
-        /// The engine's probed positions, restated as the auction PREFIX Play would be handed at the
-        /// moment the probed seat is about to call.  Two rows need restating and both are labelled:
-        /// the export probes a named seat against a longer auction, whereas Play always asks about the
-        /// seat whose turn it is, so the prefix is cut to the point where that seat is next.  The
-        /// condition being probed is unchanged in both cases.
+        /// The cheapest 2-level call - the level the whole Cappelletti structure lives on - that
+        /// legally outranks everything already bid, or null once the auction has passed the 2-level
+        /// (a 2NT opening, for instance, leaves nothing at the 2-level to bid).  Used to turn a probed
+        /// POSITION into an actual CALL so the claim can be compared and not only the scope answer.
         /// </summary>
-        private static readonly Dictionary<string, (string dealer, int[] prefix)> TriggerRows = new()
+        private static int? CheapestTwoLevelCall(IEnumerable<int> auction)
         {
-            ["direct seat, dealer North"] = ("N", new[] { NT(1) }),
-            ["direct seat, dealer East"] = ("E", new[] { NT(1) }),
-            ["direct seat, dealer South"] = ("S", new[] { NT(1) }),
-            ["direct seat, dealer West"] = ("W", new[] { NT(1) }),
-            ["balancing seat"] = ("N", new[] { NT(1), Pass, Pass }),
-            ["passed hand: opened with Pass, RoleRound is 2"] = ("W", new[] { Pass, NT(1), Pass, Pass }),
-            ["opponent opened 1H, not 1NT"] = ("N", new[] { Bid(1, Suit.Hearts) }),
-            ["opponent opened 1C, not 1NT"] = ("N", new[] { Bid(1, Suit.Clubs) }),
-            //  export probes East against "1NT Pass 2H"; cut to the point where East is next to call.
-            //  The condition under test - 1NT is no longer the contract - is identical.
-            ["1NT is no longer the contract: they transferred"] =
-                ("N", new[] { NT(1), Pass, Bid(2, Suit.Hearts), Pass, Pass }),
-            //  export probes East against "1NT Pass Pass 2C Pass Pass"; same cut, same RoleRound.
-            ["overcaller's second call, not the first"] =
-                ("N", new[] { NT(1), Pass, Pass, Bid(2, Suit.Clubs), Pass }),
-            //  North is next to call only after a full round, and a completed auction cannot be
-            //  extended, so the prefix stops at the fourth call.  What is probed is unchanged: 1NT is
-            //  OUR contract, so IsOpponentsContract is false.
-            ["our side opened: 1NT is our contract"] = ("N", new[] { NT(1), Pass, Pass, Pass }),
-        };
+            var highest = auction.Where(DeclareBid.Is).Select(b => new DeclareBid(b))
+                .OrderByDescending(CallRank).FirstOrDefault();
+
+            foreach (var suit in new[] { Suit.Clubs, Suit.Diamonds, Suit.Hearts, Suit.Spades, Suit.Unknown })
+            {
+                var candidate = new DeclareBid(2, suit);
+                if (highest == null || CallRank(candidate) > CallRank(highest))
+                    return candidate;
+            }
+
+            return null;
+        }
+
+        private static string NearMissGapOf(JsonElement row) =>
+            row.TryGetProperty("nearMissGap", out var gap) && gap.ValueKind == JsonValueKind.String
+                ? gap.GetString()
+                : null;
+
+        private static string ReasonOf(JsonElement row) =>
+            row.TryGetProperty("reason", out var reason) && reason.ValueKind == JsonValueKind.String
+                ? reason.GetString()
+                : "(the export published no reason for this row)";
 
         [TestMethod]
         public void PlayAgreesWithEveryRowOfTheEnginesOwnTriggerTruthTable()
         {
             var definitions = Definitions();
             var checkedRows = 0;
+            var appliesRows = 0;
 
             foreach (var variant in definitions.GetProperty("variants").EnumerateArray())
             {
@@ -147,48 +177,75 @@ namespace TestBots.Bridge
                     $"the export names a variant this cross-check does not cover: {variantId}");
 
                 var options = Options(variantId);
+                var liveGaps = BridgeBidding.BiddingIdentifiers
+                    .UnsupportedContinuationsForConvention(variantId).ToList();
+
                 foreach (var row in variant.GetProperty("trigger").GetProperty("probedPositions").EnumerateArray())
                 {
                     var label = row.GetProperty("label").GetString();
-                    Assert.IsTrue(TriggerRows.ContainsKey(label),
-                        $"the export added or renamed a probed trigger position ('{label}') that this " +
-                        "cross-check does not restate. Add it to TriggerRows and re-verify Play against it.");
-
-                    var (dealer, prefix) = TriggerRows[label];
-                    var answer = CappellettiScope.Ask(prefix, prefix.Length, options);
-                    Assert.AreNotEqual(CappellettiScopeAnswer.CouldNotAsk, answer,
-                        $"{variantId} / {label}: Play could not ask the engine, so nothing was compared");
-
+                    var dealer = ParseSeat(row.GetProperty("dealer").GetString());
+                    var seat = ParseSeat(row.GetProperty("seat").GetString());
+                    var auction = ParseAuction(row.GetProperty("auction").GetString());
                     var expected = row.GetProperty("cappellettiApplies").GetBoolean();
+
+                    Assert.IsTrue(auction.Count > 0, $"{variantId} / {label}: the export probed an empty auction");
+
+                    var answer = CappellettiScope.AskForSeat(auction, dealer, seat, options);
+                    Assert.AreNotEqual(CappellettiScopeAnswer.CouldNotAsk, answer,
+                        $"{variantId} / {label}: Play could not ask the engine about " +
+                        $"{row.GetProperty("auction").GetString()}, so nothing was compared");
+
                     var actual = answer == CappellettiScopeAnswer.Applies;
                     Assert.IsTrue(expected == actual,
-                        $"{variantId} / {label}: the export says cappellettiApplies={expected} but Play's " +
-                        $"card-play trigger scope answered {answer}");
+                        $"{variantId} / {label} ({row.GetProperty("auction").GetString()}, dealer " +
+                        $"{row.GetProperty("dealer").GetString()}, seat {row.GetProperty("seat").GetString()}): " +
+                        $"the export says cappellettiApplies={expected} but Play's card-play trigger scope " +
+                        $"answered {answer}. Reason published by the engine: {ReasonOf(row)}");
 
-                    //  The export's own dealer and the seat it probes must line up with the prefix this
-                    //  cross-check restated, or the comparison above is about a different position.
-                    var expectedSeat = (ParseSeat(dealer) + prefix.Length) % 4;
-                    var probedSeat = ParseSeat(row.GetProperty("seat").GetString());
-                    Assert.AreEqual(expectedSeat, probedSeat,
-                        $"{variantId} / {label}: the restated prefix does not leave the probed seat to call");
+                    //  A row the engine flags as a NEAR MISS is one it treats as Cappelletti-shaped but
+                    //  outside the agreement, and it names the published gap it falls into.  That name
+                    //  must exist in the live registry, or the export is advertising a gap the engine
+                    //  no longer reports - and the conservative fall-through arms that quote it would
+                    //  be quoting nothing.
+                    var gap = NearMissGapOf(row);
+                    if (gap != null)
+                    {
+                        CollectionAssert.Contains(liveGaps, gap,
+                            $"{variantId} / {label}: the export names a near-miss gap the live registry " +
+                            "does not publish. Regenerate the export and re-read every fall-through arm.");
+                        Assert.IsFalse(expected,
+                            $"{variantId} / {label}: a near miss cannot also be a position the trigger fires in");
+                    }
 
                     checkedRows++;
+                    if (expected) appliesRows++;
                 }
             }
 
-            Assert.AreEqual(VariantIds.Length * TriggerRows.Count, checkedRows,
-                "every probed position of every variant must have been compared");
+            //  Both directions must be represented, or "Play agrees with every row" could pass on a
+            //  table of nothing but non-triggers.
+            Assert.IsTrue(checkedRows >= 2 * VariantIds.Length,
+                $"only {checkedRows} probed positions were compared - the export shrank");
+            Assert.IsTrue(appliesRows >= VariantIds.Length,
+                $"only {appliesRows} rows say the trigger fires; a table with no positive rows would " +
+                "let a scope that always answers 'no' pass");
+            Assert.IsTrue(checkedRows - appliesRows >= VariantIds.Length,
+                "a table with no negative rows would let a scope that always answers 'yes' pass");
         }
 
         [TestMethod]
         public void PlayClaimsTheOvercallExactlyWhereTheExportsTriggerTableSaysItApplies()
         {
-            //  The row-by-row claim, at the layer that would move an opening lead: append a 2C to the
-            //  prefix and ask whether Play tags it Cappelletti.  Rows whose auction is already complete
-            //  cannot take another call, and are named rather than silently skipped.
+            //  The same rows, one layer down: where the probed seat is the one about to call and the
+            //  auction can still take a 2-level bid, append that bid and ask whether Play TAGS it
+            //  Cappelletti.  This is the layer that moves an opening lead, so agreeing about the scope
+            //  is not enough - the interpreter has to agree too.  Rows that cannot be extended are
+            //  counted and named, never silently dropped.
             var definitions = Definitions();
-            const string completed = "our side opened: 1NT is our contract";
             var checkedRows = 0;
+            var positives = 0;
+            var negatives = 0;
+            var skipped = new List<string>();
 
             foreach (var variant in definitions.GetProperty("variants").EnumerateArray())
             {
@@ -198,22 +255,56 @@ namespace TestBots.Bridge
                 foreach (var row in variant.GetProperty("trigger").GetProperty("probedPositions").EnumerateArray())
                 {
                     var label = row.GetProperty("label").GetString();
-                    if (label == completed) continue;
+                    var dealer = ParseSeat(row.GetProperty("dealer").GetString());
+                    var seat = ParseSeat(row.GetProperty("seat").GetString());
+                    var auction = ParseAuction(row.GetProperty("auction").GetString());
 
-                    var (_, prefix) = TriggerRows[label];
-                    var auction = prefix.Concat(new[] { Bid(2, Suit.Clubs) }).ToList();
-                    var interpreted = InterpretedBid.InterpretHistory(new BridgeBidHistory(auction), options);
-                    var claimed = interpreted[prefix.Length].BidConvention == BidConvention.Cappelletti;
+                    //  Appending a call makes it the NEXT seat's call.  Where the export probes a seat
+                    //  that is not next to call, the appended call would belong to somebody else and
+                    //  the comparison would be meaningless, so the row is named and skipped.
+                    if ((dealer + auction.Count) % 4 != seat)
+                    {
+                        skipped.Add($"{variantId}/{label} (probed seat is not next to call)");
+                        continue;
+                    }
 
-                    Assert.AreEqual(row.GetProperty("cappellettiApplies").GetBoolean(), claimed,
-                        $"{variantId} / {label}: Play tagged a 2C as Cappelletti={claimed} where the " +
-                        "engine's own truth table says otherwise");
+                    var next = CheapestTwoLevelCall(auction);
+                    if (next == null)
+                    {
+                        skipped.Add($"{variantId}/{label} (auction is already above the 2-level)");
+                        continue;
+                    }
+
+                    var extended = auction.Concat(new[] { next.Value }).ToList();
+                    var interpreted = InterpretedBid.InterpretHistory(new BridgeBidHistory(extended), options);
+                    var claimed = interpreted[auction.Count].BidConvention == BidConvention.Cappelletti;
+                    var expected = row.GetProperty("cappellettiApplies").GetBoolean();
+
+                    Assert.IsTrue(expected == claimed,
+                        $"{variantId} / {label}: Play tagged the appended 2-level call as " +
+                        $"Cappelletti={claimed} where the engine's own truth table says " +
+                        $"cappellettiApplies={expected}");
                     checkedRows++;
+                    if (expected) positives++; else negatives++;
                 }
             }
 
-            Assert.AreEqual(VariantIds.Length * (TriggerRows.Count - 1), checkedRows);
+            //  Non-vacuity in BOTH directions.  A table of nothing but non-triggers would let an
+            //  interpreter that never claims Cappelletti pass, and a table of nothing but triggers
+            //  would let one that always claims it pass.
+            Assert.IsTrue(positives >= VariantIds.Length,
+                $"only {positives} rows exercised a claimed Cappelletti overcall; skipped: {string.Join("; ", skipped)}");
+            Assert.IsTrue(negatives >= VariantIds.Length,
+                $"only {negatives} rows exercised a correctly REJECTED overcall; skipped: {string.Join("; ", skipped)}");
+            Assert.IsTrue(checkedRows + skipped.Count >= 2 * VariantIds.Length,
+                "rows were neither compared nor accounted for");
+            TestContext.WriteLine(
+                $"compared {checkedRows} rows ({positives} claimed, {negatives} rejected); " +
+                $"skipped {skipped.Count}: {string.Join("; ", skipped)}");
         }
+
+        /// <summary>Shared so the two arms above report through the test output.</summary>
+        public TestContext TestContext { get; set; }
 
         //  ── 2. the published meanings ────────────────────────────────────────────────────────────
 

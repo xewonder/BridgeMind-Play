@@ -214,13 +214,77 @@ namespace TestBots.Bridge
             var options = Options(Config(null, "Cappelletti"));
 
             //  After 1NT - X the fourth seat is the DOUBLER'S PARTNER, i.e. an advancer, so the
-            //  overcall trigger is not live for it; the same holds after the redouble.  Recorded here
-            //  because the published gap is "Cappelletti over a 1NT opening that has been doubled or
-            //  redoubled", and the place that gap actually binds in Play is the ADVANCE chain, which
-            //  is covered by the uncontested arms below and by the card-level fixtures.
+            //  overcall trigger is not live for it; the same holds after the redouble.  The place the
+            //  doubled/redoubled gap binds in Play is the ADVANCE chain, covered by the uncontested
+            //  arms below and by the card-level fixtures - and, since the pin moved to the build that
+            //  reads Contract.Risk instead of the unreachable RightHandOpponent.Doubled test, also by
+            //  the named-seat arm that follows.
             Assert.AreEqual(CappellettiScopeAnswer.DoesNotApply, Scope(new[] { NT(1), Double }, 2, options));
             Assert.AreEqual(CappellettiScopeAnswer.DoesNotApply,
                 Scope(new[] { NT(1), Double, Redouble }, 3, options));
+        }
+
+        /// <summary>
+        /// The doubled/redoubled guard became REACHABLE when the engine moved it from
+        /// <c>!RightHandOpponent.Doubled</c> - which no RoleRound-1 overcaller could ever trip, since
+        /// only our own side may double the opponents' contract - to <c>Contract.Risk == Undoubled</c>.
+        /// These three positions are the ones that arm now decides, asked about the NAMED seat rather
+        /// than about whoever is next to call, which is how the engine's own published truth table
+        /// phrases them.
+        /// </summary>
+        [TestMethod]
+        public void TheRedoubledOneNotrumpGuardIsReachableForANamedSeatAndPlayHonoursIt()
+        {
+            var options = Options(Config(null, "Cappelletti"));
+
+            //  1NT - X - P - P - XX, asking about East, who doubled.  1NT is still the contract and
+            //  East is still the overcaller; what excludes it now is the redouble itself.
+            Assert.AreEqual(CappellettiScopeAnswer.DoesNotApply,
+                CappellettiScope.AskForSeat(
+                    new[] { NT(1), Double, Pass, Pass, Redouble }, 0, 1, options),
+                "a redouble of their 1NT takes the position outside the agreement");
+
+            //  The same auction BEFORE the redouble: East's double is the Cappelletti penalty double
+            //  and the trigger is live.  Without this control the arm above would pass on a gate that
+            //  simply answers "no" to everything.
+            Assert.AreEqual(CappellettiScopeAnswer.Applies,
+                CappellettiScope.AskForSeat(new[] { NT(1) }, 0, 1, options),
+                "the direct-seat overcaller is inside the trigger, so the arm above is not vacuous");
+
+            //  1NT - X - XX, asking about West: not the overcaller, so the trigger cannot be live.
+            Assert.AreEqual(CappellettiScopeAnswer.DoesNotApply,
+                CappellettiScope.AskForSeat(new[] { NT(1), Double, Redouble }, 0, 3, options));
+
+            //  1NT - 2C - 2D, asking about West: an opponent bid over our artificial overcall, and
+            //  West is the advancer.  Play's uncontested gate handles the advance side; this pins that
+            //  the scope probe agrees about the seat.
+            Assert.AreEqual(CappellettiScopeAnswer.DoesNotApply,
+                CappellettiScope.AskForSeat(
+                    new[] { NT(1), Bid(2, Suit.Clubs), Bid(2, Suit.Diamonds) }, 0, 3, options));
+        }
+
+        [TestMethod]
+        public void TheTriggerScopeAnswerDependsOnlyOnTheAuctionDealerAndConfiguration()
+        {
+            //  AskForSeat takes three integers and an options object: there is no hand parameter to
+            //  pass, and the reconstructed Game is given no deal, so every PositionState it builds has
+            //  a null private hand summary.  This pins the observable consequence - the answer varies
+            //  with the configuration and with nothing else that a caller could vary - and confirms the
+            //  trigger scope is variant-independent, which is why the probe can ask with either token.
+            var auction = new[] { NT(1), Double, Pass, Pass, Redouble };
+
+            var standard = CappellettiScope.AskForSeat(auction, 0, 1, Options(Config(null, "Cappelletti")));
+            var modified = CappellettiScope.AskForSeat(auction, 0, 1, Options(Config(null, "ModifiedCappelletti")));
+            var withSystem = CappellettiScope.AskForSeat(auction, 0, 1, Options(Config("PrecisionClub", "ModifiedCappelletti")));
+
+            Assert.AreEqual(standard, modified, "the trigger scope is variant-independent");
+            Assert.AreEqual(standard, withSystem, "the trigger scope does not depend on the system either");
+            Assert.AreEqual(CappellettiScopeAnswer.DoesNotApply, standard);
+
+            //  A different SEAT in the same auction gets a different answer, so the seat argument is
+            //  genuinely consulted and not folded into the auction.
+            Assert.AreNotEqual(standard, CappellettiScope.AskForSeat(new[] { NT(1) }, 0, 1,
+                Options(Config(null, "Cappelletti"))));
         }
 
         //  ── the advance chain: only a Pass in between ────────────────────────────────────────────

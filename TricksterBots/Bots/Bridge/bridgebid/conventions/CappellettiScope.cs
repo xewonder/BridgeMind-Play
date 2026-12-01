@@ -81,10 +81,49 @@ namespace Trickster.Bots
         public static CappellettiScopeAnswer Ask(
             IReadOnlyList<int> chronologicalAuction, int callIndex, BridgeBotOptions options)
         {
+            return AskCore(chronologicalAuction, callIndex, 0, null, options);
+        }
+
+        /// <summary>
+        /// Asks the authoritative engine whether the Cappelletti trigger is live for ONE NAMED SEAT at
+        /// the end of a whole auction, rather than for whoever happens to be next to call.
+        ///
+        /// This is the form the engine's own published trigger truth table is written in: a dealer, an
+        /// auction and a seat, plus the answer the engine gives for that seat.  Play's production path
+        /// never needs it - it always interprets the call about to be made, which is <see cref="Ask"/> -
+        /// but a cross-check that restated each table row as "the auction truncated to the point where
+        /// this seat is next" would compare a paraphrase of the engine's question instead of the
+        /// question itself, and several published rows cannot be restated that way without changing
+        /// WHICH gate condition decides them.  Asking about the named seat removes the paraphrase.
+        /// </summary>
+        /// <param name="chronologicalAuction">The complete auction, in order, starting with the dealer.</param>
+        /// <param name="dealerSeatOrdinal">The dealer as 0=North, 1=East, 2=South, 3=West - the ordinals <c>BridgeBidding.Direction</c> uses.</param>
+        /// <param name="probedSeatOrdinal">The seat to ask about, on the same ordinals.</param>
+        public static CappellettiScopeAnswer AskForSeat(
+            IReadOnlyList<int> chronologicalAuction,
+            int dealerSeatOrdinal,
+            int probedSeatOrdinal,
+            BridgeBotOptions options)
+        {
+            return AskCore(chronologicalAuction,
+                chronologicalAuction == null ? 0 : chronologicalAuction.Count,
+                dealerSeatOrdinal, probedSeatOrdinal, options);
+        }
+
+        private static CappellettiScopeAnswer AskCore(
+            IReadOnlyList<int> chronologicalAuction, int callIndex, int dealerSeatOrdinal,
+            int? probedSeatOrdinal, BridgeBotOptions options)
+        {
             if (chronologicalAuction == null || options == null)
                 return CappellettiScopeAnswer.CouldNotAsk;
 
             if (callIndex < 0 || callIndex > chronologicalAuction.Count)
+                return CappellettiScopeAnswer.CouldNotAsk;
+
+            if (dealerSeatOrdinal < 0 || dealerSeatOrdinal > 3)
+                return CappellettiScopeAnswer.CouldNotAsk;
+
+            if (probedSeatOrdinal.HasValue && (probedSeatOrdinal.Value < 0 || probedSeatOrdinal.Value > 3))
                 return CappellettiScopeAnswer.CouldNotAsk;
 
             //  Which convention string to probe with.  The trigger position is VARIANT-INDEPENDENT -
@@ -101,10 +140,11 @@ namespace Trickster.Bots
             {
                 var game = new BridgeBidding.Game
                 {
-                    //  The prefix is already chronological from the dealer, so the absolute direction
-                    //  of the dealer is irrelevant: everything AppliesAt reads (opening bid, roles,
-                    //  contract, whose turn it is) is relative to it.
-                    Dealer = BridgeBidding.Direction.N,
+                    //  On the production path the prefix is already chronological from the dealer, so
+                    //  the absolute direction of the dealer is irrelevant: everything AppliesAt reads
+                    //  (opening bid, roles, contract, whose turn it is) is relative to it.  AskForSeat
+                    //  passes the real dealer because it names the probed seat absolutely.
+                    Dealer = (BridgeBidding.Direction)dealerSeatOrdinal,
                     Vulnerable = BridgeBidding.Vulnerable.None,
                     BidSystemNS = options.Configuration.BidSystemIdentifier,
                     BidSystemEW = options.Configuration.BidSystemIdentifier,
@@ -119,7 +159,11 @@ namespace Trickster.Bots
                 var state = new BridgeBidding.BiddingState(game);
 
                 //  After replaying callIndex calls, NextToAct is the seat that makes call[callIndex].
-                return global::BridgeBidding.Cappelletti.AppliesAt(state.NextToAct)
+                var position = probedSeatOrdinal.HasValue
+                    ? state.Positions[(BridgeBidding.Direction)probedSeatOrdinal.Value]
+                    : state.NextToAct;
+
+                return global::BridgeBidding.Cappelletti.AppliesAt(position)
                     ? CappellettiScopeAnswer.Applies
                     : CappellettiScopeAnswer.DoesNotApply;
             }

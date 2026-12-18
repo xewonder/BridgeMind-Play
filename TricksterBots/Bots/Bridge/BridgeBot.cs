@@ -1024,6 +1024,25 @@ namespace Trickster.Bots
             if (aceKingSequences.Any())
                 return aceKingSequences.First().First();
 
+            // Attack our own long strong suit after trick one. A suit we hold six or more of,
+            // headed by at least two top honours, is a source of tricks in its own right - not
+            // just partner's suit or an unbid suit. Game 641 trick six (3C by North): East on lead
+            // holds AH QH JH 9H 6H 5H, a suit it opened 1H and rebid 2H, yet the old code fell
+            // through to the unbid spades and led 5S, never attacking the long heart suit. Lead
+            // the top of it. Scoped to after the opening lead, to non-trump suits, and to six-plus
+            // cards so a mere five-card holding (board 556 trick two, East's AC QC TC 5C 3C, which
+            // must still switch to 4H) and the trump/sequence/partner priorities above are untouched.
+            if (!IsOpeningLead(state))
+            {
+                var ownLongStrongSuits = cardsBySuit
+                    .Where(cs => cs.Key != state.trumpSuit && cs.Value.Count >= 6)
+                    .Where(cs => cs.Value.Count(c => c.rank >= Rank.Queen) >= 2)
+                    .OrderByDescending(cs => cs.Value.Count)
+                    .ToList();
+                if (ownLongStrongSuits.Any())
+                    return ownLongStrongSuits.First().Value.First();
+            }
+
             // Do not lead suit with ace unless leading ace
             // Preference to lead unbid suits. Low from K or Q better than low from J, generally
             // Generally better to lead from three small than away from an honor
@@ -1053,12 +1072,20 @@ namespace Trickster.Bots
 
         private Card SuggestDefensiveLeadAfterFirstTrick(SuggestCardState<BridgeOptions> state)
         {
-            // General principle: if you have a trick that is now good as the defender,
-            // and it is the "setting trick" aka the trick to defeat the contract,
-            // take it.
-            int tricksNeededToSet = GetTricksNeededToSet(state);
+            // General principle: if you have a trick that is now good as the defender, take it.
+            // Enough winners to set the contract -> cash the setting trick (the original rule).
+            // Otherwise cash them only when the contract is already dead - more tricks are needed
+            // to set than remain. On lead there is then no hold-up reason to duck a boss, and
+            // GetSureWinners already drops off-suit bosses the opponents can ruff; leading away
+            // instead strands the winners with no way back on lead. Game 640 trick ten (1NT by
+            // South): East on lead holds QS TS JD 9D with AS KS JS all gone, so QS and TS are
+            // established; five tricks are needed to set but only four remain, and the old
+            // "must be enough to set" gate fell through to partner's suit JD, stranding both
+            // spade winners. Cashing them banks two tricks the defence otherwise loses.
             var sureWinners = GetSureWinners(state);
-            if (sureWinners.Any() && sureWinners.Count() >= tricksNeededToSet)
+            var tricksNeededToSet = GetTricksNeededToSet(state);
+            var tricksRemaining = 13 - state.cardsPlayed.Count / 4;
+            if (sureWinners.Any() && (sureWinners.Count() >= tricksNeededToSet || tricksNeededToSet > tricksRemaining))
                 return sureWinners.First();
 
             // if we're holding boss trump and partner is void, play it to pull trump
@@ -1238,6 +1265,13 @@ namespace Trickster.Bots
             if (winnerAtRisk != null)
                 return winnerAtRisk;
 
+            //  A master winner with no way back on lead dies if we duck it. Sibling to the rule above,
+            //  checked after it so the cheap-dummy-trick shape keeps its answer; this only replaces the
+            //  "play low" default in the one shape where the boss is entryless.
+            var entrylessBoss = TryCashEntrylessBossInLedSuit(state, ledSuit);
+            if (entrylessBoss != null)
+                return entrylessBoss;
+
             // Second hand rules: play low generally best.
             return SuggestDefensiveDiscard(state);
         }
@@ -1309,6 +1343,78 @@ namespace Trickster.Bots
                 .Where(c => EffectiveSuit(c) == ledSuit && IsCardHigh(c, ourCardsAndTricks))
                 .OrderBy(RankSort)
                 .FirstOrDefault();
+        }
+
+        //  WHY THIS EXISTS
+        //  "Second hand low" also fails when the card we keep is a master winner we can never get back
+        //  on lead to cash. Game 642 trick six (2H by South): declarer leads the 3D, West second hand
+        //  holds AD TD 9D 7D 6D and dummy North plays after West with QD 8D 5D 2D. West's only winner
+        //  is the AD; its off-suit bosses are not entries because the opponents still hold trump and
+        //  can ruff them (the KS in fact fell to a ruff later in the recorded game). Ducking 6D lets
+        //  dummy's QD win and the AD dies without ever taking a trick. So cash the boss now.
+        //
+        //  HOW IT DIFFERS FROM THE SIBLING ABOVE
+        //  TryCashWinnerThreatenedByCheapDummyTrick fires when dummy's SMALLEST card already outranks
+        //  the lead, so ducking loses the trick outright. Here dummy's smallest (2D) is BELOW the lead
+        //  (3D), so that rule declines - but ducking still strands an entryless winner. This rule covers
+        //  that second shape and is checked after the sibling so the sibling's answers are untouched.
+        //
+        //  WHAT IT READS (and what it must never read)
+        //  Public information only: our own legal cards, the cards already played, dummy's exposed hand
+        //  (gated by CanSeeHand), and the suit partner has shown out of, deduced from the cards played.
+        //  No opponent hand is constructed or measured.
+        private Card TryCashEntrylessBossInLedSuit(SuggestCardState<BridgeOptions> state, Suit ledSuit)
+        {
+            var ledCard = state.trick[0];
+
+            //  notrump is where ducking IS a technique (hold-up), and a trump led through us cannot be
+            //  ruffed - same scope as the sibling rule
+            if (state.trumpSuit == Suit.Unknown || EffectiveSuit(ledCard) == state.trumpSuit)
+                return null;
+
+            var players = new PlayersCollectionBase(this, state.players);
+            var dummy = GetDummy(state);
+
+            //  only when dummy plays immediately after us and is visible
+            if (GetNextSeat(state) != dummy.Seat || !CanSeeHand(players, state.player, dummy))
+                return null;
+
+            var dummyHand = new Hand(dummy.Hand);
+            var dummyCardsInSuit = dummyHand.Where(c => EffectiveSuit(c) == ledSuit).ToList();
+
+            //  dummy must still hold the led suit: then dummy must follow, so the winner we cash cannot
+            //  be ruffed on THIS trick. If dummy is void, a ruff is possible and cashing is wasteful.
+            if (!dummyCardsInSuit.Any())
+                return null;
+
+            //  no trump-safe re-entry outside the led suit. GetSureWinners already drops off-suit bosses
+            //  the opponents can ruff, so a winner it reports elsewhere is a genuine way back on lead -
+            //  with one, ducking is not fatal and we keep the ordinary play-low technique.
+            if (GetSureWinners(state).Any(c => EffectiveSuit(c) != ledSuit))
+                return null;
+
+            //  the boss in the led suit: the cheapest of our cards that nothing outstanding beats,
+            //  accounting for our own hand, the cards played and dummy's visible cards in the suit
+            var knownCards = state.legalCards.Concat(state.cardsPlayed).Concat(dummyCardsInSuit);
+            var boss = state.legalCards
+                .Where(c => EffectiveSuit(c) == ledSuit && IsCardHigh(c, knownCards))
+                .OrderBy(RankSort)
+                .FirstOrDefault();
+            if (boss == null)
+                return null;
+
+            //  the boss must actually TAKE this trick, i.e. outrank the card led (which is winning).
+            //  Cashing a boss that sits under the led card only wastes it (board 556 trick three, QH
+            //  under declarer's KH, must still play low).
+            if (RankSort(boss) <= RankSort(ledCard))
+                return null;
+
+            //  partner plays last: if partner has shown out of the led suit they will ruff, and cashing
+            //  our winner would burn it instead of banking the trick
+            if (players.TargetIsVoidInSuit(state.player, players.PartnerOf(state.player), ledSuit, state.cardsPlayed))
+                return null;
+
+            return boss;
         }
 
         private bool IsEquivalent(Card card, Card target, IEnumerable<Card> cardsOutOfPlay)
